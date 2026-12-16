@@ -11,6 +11,7 @@ import {
 import { Routes, Route, Link, Navigate, useLocation } from "react-router-dom";
 import { supabase } from "./supabaseClient"; // Make sure this matches your path
 
+import ChatbotStudio from "./pages/ChatbotStudio";
 import Login from "./pages/Login";
 import Register from "./pages/Register";
 import Dashboard from "./pages/Dashboard";
@@ -192,6 +193,7 @@ export default function App() {
       <Route path="/" element={<HomePage />} />
       <Route path="/login" element={session ? <Navigate to="/dashboard" replace /> : <Login />} />
       <Route path="/register" element={session ? <Navigate to="/dashboard" replace /> : <Register />} />
+      <Route path="/chatbots" element={protect(<ChatbotStudio key={session?.user?.id} userId={session?.user?.id} />)} />
       <Route path="/dashboard" element={protect(<Dashboard />)} />
       <Route path="/fsd-generator" element={protect(<FSDGenerator />)} />
       <Route path="/workflow-automation" element={protect(<WorkflowAutomation />)} />
