@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   Bot,
   Workflow,
@@ -16,9 +16,18 @@ import { useNavigate } from "react-router-dom";
 export default function Dashboard() {
   const navigate = useNavigate();
 
+  const [loggingOut, setLoggingOut] = useState(false);
   async function handleLogout() {
-    await supabase.auth.signOut();
-    navigate("/");
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      const { error } = await supabase.auth.signOut();
+      if (error) throw error;
+      window.location.replace("/");
+    } catch {
+      setLoggingOut(false);
+      window.alert("Unable to log out. Please try again.");
+    }
   }
 
   const tools = [
@@ -75,10 +84,11 @@ export default function Dashboard() {
 
           <button
             onClick={handleLogout}
+            disabled={loggingOut}
             className="bg-cyan-400 text-slate-950 px-5 py-2 rounded-full font-semibold hover:bg-cyan-300 inline-flex items-center gap-2"
           >
             <LogOut className="w-5 h-5" />
-            Logout
+            {loggingOut ? "Logging out..." : "Logout"}
           </button>
         </div>
       </header>
