@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { supabase } from "../supabaseClient";
 
 export default function FSDGenerator() {
   const [requirement, setRequirement] = useState("");
@@ -27,9 +28,14 @@ export default function FSDGenerator() {
         formData.append("template", templateText);
       }
 
-      // --- UPDATED LIVE URL HERE ---
+      const { data: { session }, error: sessionError } = await supabase.auth.getSession();
+      if (sessionError || !session) {
+        alert("Please sign in again.");
+        return;
+      }
       const response = await fetch("https://automind-backend-ijqq.onrender.com/generate-fsd", {
         method: "POST",
+        headers: { Authorization: `Bearer ${session.access_token}` },
         // Note: Do NOT set Content-Type manually when using FormData. 
         // The browser handles the multipart boundaries automatically.
         body: formData, 
