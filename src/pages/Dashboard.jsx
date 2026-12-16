@@ -23,7 +23,7 @@ export default function Dashboard() {
     try {
       const { error } = await supabase.auth.signOut();
       if (error) throw error;
-      window.location.replace("/");
+      navigate("/", { replace: true });
     } catch {
       setLoggingOut(false);
       window.alert("Unable to log out. Please try again.");
