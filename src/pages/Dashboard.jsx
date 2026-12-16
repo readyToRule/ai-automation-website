@@ -65,13 +65,11 @@ export default function Dashboard() {
               Tools
             </a>
 
-            <a href="#overview" className="hover:text-white">
+            <a href="#tools" className="hover:text-white">
               Overview
             </a>
 
-            <a href="#support" className="hover:text-white">
-              Support
-            </a>
+            
           </nav>
 
           <button
@@ -160,7 +158,7 @@ export default function Dashboard() {
             {tools.map((tool) => (
               <div
                 key={tool.title}
-                onClick={() => tool.path && navigate(tool.path)}
+                
                 className="bg-slate-950 border border-white/10 rounded-3xl p-7 min-h-[250px] flex flex-col justify-between hover:border-cyan-400 hover:scale-105 transition cursor-pointer"
               >
                 <div>
@@ -177,9 +175,7 @@ export default function Dashboard() {
                   </p>
                 </div>
 
-                <button className="mt-6 bg-cyan-400 text-slate-950 px-5 py-2 rounded-full font-semibold hover:bg-cyan-300 w-fit">
-                  Open Tool
-                </button>
+                <button type="button" disabled={!tool.path} onClick={() => navigate(tool.path)} className="mt-6 bg-cyan-400 text-slate-950 px-5 py-2 rounded-full font-semibold hover:bg-cyan-300 w-fit disabled:opacity-50 disabled:cursor-not-allowed">{tool.path ? "Open Tool" : "Coming Soon"}</button>
               </div>
             ))}
           </div>
