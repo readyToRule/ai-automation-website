@@ -25,6 +25,7 @@ export default function Dashboard() {
       {
         icon: <Bot className="w-8 h-8" />,
         title: "AI Chatbots",
+        path: "/chatbots",
         desc: "Smart chatbots for websites, WhatsApp, and customer support to answer queries 24/7.",
       },
       {
