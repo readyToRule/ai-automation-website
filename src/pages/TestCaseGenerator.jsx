@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { supabase } from "../supabaseClient";
 
 export default function TestCaseGenerator() {
   const [requirement, setRequirement] = useState("");
@@ -15,11 +16,16 @@ export default function TestCaseGenerator() {
       setLoading(true);
       setTestCases("");
 
-      // --- UPDATED LIVE URL HERE ---
+      const { data: { session }, error: sessionError } = await supabase.auth.getSession();
+      if (sessionError || !session) {
+        alert("Please sign in again.");
+        return;
+      }
       const response = await fetch("https://automind-backend-ijqq.onrender.com/generate-test-cases", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
         },
         body: JSON.stringify({ requirement }),
       });
