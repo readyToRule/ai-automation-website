@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Bot,
   Workflow,
@@ -8,7 +8,7 @@ import {
   CheckCircle,
 } from "lucide-react";
 
-import { Routes, Route, Link, useNavigate } from "react-router-dom";
+import { Routes, Route, Link, Navigate, useLocation } from "react-router-dom";
 import { supabase } from "./supabaseClient"; // Make sure this matches your path
 
 import Login from "./pages/Login";
@@ -176,35 +176,27 @@ function HomePage() {
 }
 
 export default function App() {
-  const navigate = useNavigate();
-
+  const location = useLocation();
+  const [session, setSession] = useState(undefined);
   useEffect(() => {
-    // 1. Check immediately on load (Catches the fast Google redirect)
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      if (session) {
-        navigate("/dashboard");
-      }
+    let active = true;
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, next) => {
+      if (active) setSession(next);
     });
-
-    // 2. Listen for any future login/logout events
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
-      if (session) {
-        navigate("/dashboard");
-      }
-    });
-
-    return () => subscription.unsubscribe();
-  }, [navigate]);
-
+    return () => { active = false; subscription.unsubscribe(); };
+  }, []);
+  if (session === undefined) return <div className="min-h-screen bg-slate-950 text-white p-8">Loading session...</div>;
+  const protect = (page) => session ? page : <Navigate to="/login" replace state={{ from: location.pathname }} />;
   return (
     <Routes>
       <Route path="/" element={<HomePage />} />
-      <Route path="/login" element={<Login />} />
-      <Route path="/register" element={<Register />} />
-      <Route path="/dashboard" element={<Dashboard />} />
-      <Route path="/fsd-generator" element={<FSDGenerator />} />
-      <Route path="/workflow-automation" element={<WorkflowAutomation />} />
-      <Route path="/test-case-generator" element={<TestCaseGenerator />} />
+      <Route path="/login" element={session ? <Navigate to="/dashboard" replace /> : <Login />} />
+      <Route path="/register" element={session ? <Navigate to="/dashboard" replace /> : <Register />} />
+      <Route path="/dashboard" element={protect(<Dashboard />)} />
+      <Route path="/fsd-generator" element={protect(<FSDGenerator />)} />
+      <Route path="/workflow-automation" element={protect(<WorkflowAutomation />)} />
+      <Route path="/test-case-generator" element={protect(<TestCaseGenerator />)} />
+      <Route path="*" element={<Navigate to={session ? "/dashboard" : "/"} replace />} />
     </Routes>
   );
 }
