@@ -179,15 +179,20 @@ function HomePage() {
 export default function App() {
   const location = useLocation();
   const [session, setSession] = useState(undefined);
+  const [signedOut, setSignedOut] = useState(false);
   useEffect(() => {
     let active = true;
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, next) => {
-      if (active) setSession(next);
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, next) => {
+      if (active) {
+        if (event === "SIGNED_OUT") setSignedOut(true);
+        else if (next) setSignedOut(false);
+        setSession(next);
+      }
     });
     return () => { active = false; subscription.unsubscribe(); };
   }, []);
   if (session === undefined) return <div className="min-h-screen bg-slate-950 text-white p-8">Loading session...</div>;
-  const protect = (page) => session ? page : <Navigate to="/login" replace state={{ from: location.pathname }} />;
+  const protect = (page) => session ? page : <Navigate to={signedOut ? "/" : "/login"} replace state={signedOut ? undefined : { from: location.pathname }} />;
   return (
     <Routes>
       <Route path="/" element={<HomePage />} />
