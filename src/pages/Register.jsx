@@ -1,6 +1,6 @@
 
 import { useState } from "react";
-import { supabase } from "../supabaseClient";
+import { supabase, setRememberMe } from "../supabaseClient";
 
 export default function Register() {
   const [email, setEmail] = useState("");
@@ -8,6 +8,7 @@ export default function Register() {
 
   async function handleRegister(e) {
     e.preventDefault();
+    setRememberMe(false);
 
     const { error } = await supabase.auth.signUp({
       email,
