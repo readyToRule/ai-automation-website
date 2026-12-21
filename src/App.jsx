@@ -9,7 +9,7 @@ import {
 } from "lucide-react";
 
 import { Routes, Route, Link, Navigate, useLocation } from "react-router-dom";
-import { supabase } from "./supabaseClient"; // Make sure this matches your path
+import { supabase, authStorage } from "./supabaseClient"; // Make sure this matches your path
 
 import ChatbotStudio from "./pages/ChatbotStudio";
 import Login from "./pages/Login";
@@ -191,6 +191,52 @@ export default function App() {
     });
     return () => { active = false; subscription.unsubscribe(); };
   }, []);
+  const userId = session?.user?.id;
+  const lastSignIn = session?.user?.last_sign_in_at;
+  const [locked, setLocked] = useState(false);
+  useEffect(() => {
+    if (!userId) { setLocked(false); return; }
+    const key = "automind-activity-" + userId;
+    const remember = sessionStorage.getItem("automind-remember-me") === "yes" ||
+      (sessionStorage.getItem("automind-remember-me") === null &&
+       Object.keys(localStorage).some(k => /^sb-.*-auth-token$/.test(k)));
+    const maxAge = (remember ? 7 * 24 : 8) * 60 * 60 * 1000;
+    const idle = 15 * 60 * 1000;
+    const start = Date.parse(lastSignIn);
+    let expired = false;
+    let last = Number(authStorage.getItem(key)) || Date.now();
+    const check = () => {
+      last = Math.max(last, Number(authStorage.getItem(key)) || 0);
+      if (expired) return false;
+      if (Date.now() - last >= idle || !Number.isFinite(start) || Date.now() - start >= maxAge) {
+        expired = true;
+        setLocked(true);
+        void supabase.auth.signOut({ scope: "local" }).then(({error}) => {
+          if (!error) authStorage.removeItem(key);
+        }).catch(() => {});
+        return false;
+      }
+      return true;
+    };
+    const activity = () => {
+      if (document.visibilityState !== "visible" || !check()) return;
+      last = Date.now();
+      authStorage.setItem(key, String(last));
+    };
+    if (check()) authStorage.setItem(key, String(last));
+    const events = ["pointerdown", "keydown", "scroll"];
+    events.forEach(e => window.addEventListener(e, activity, { passive: true }));
+    document.addEventListener("visibilitychange", check);
+    window.addEventListener("focus", check);
+    const timer = window.setInterval(check, 1000);
+    return () => {
+      events.forEach(e => window.removeEventListener(e, activity));
+      document.removeEventListener("visibilitychange", check);
+      window.removeEventListener("focus", check);
+      window.clearInterval(timer);
+    };
+  }, [userId, lastSignIn]);
+  if (locked && session) return <div className="min-h-screen bg-slate-950 text-white p-8">Session expired. <button onClick={async () => { const {error} = await supabase.auth.signOut({scope:"local"}); if (error) alert("Unable to sign out. Please retry."); }}>Sign out and log in again</button></div>;
   if (session === undefined) return <div className="min-h-screen bg-slate-950 text-white p-8">Loading session...</div>;
   const protect = (page) => session ? page : <Navigate to={signedOut ? "/" : "/login"} replace state={signedOut ? undefined : { from: location.pathname }} />;
   return (
