@@ -14,6 +14,21 @@ async function request(path, options={}) {
 }
 export default function QAStudio() {
   const [projects,setProjects]=useState([]);
+  const [pairing,setPairing]=useState("");
+  const [privateProject,setPrivateProject]=useState("");
+  const [privateConsent,setPrivateConsent]=useState(false);
+  const [privateBusy,setPrivateBusy]=useState(false);
+  const [privateResult,setPrivateResult]=useState(null);
+  const [privateError,setPrivateError]=useState("");
+  async function runPrivate(){
+    const project=projects.find(p=>p.id===privateProject);
+    if(!project||!privateConsent||!approved.includes(project.id))return;
+    setPrivateBusy(true);setPrivateError("");setPrivateResult(null);
+    try{
+      const response=await fetch("http://127.0.0.1:8765/run",{method:"POST",headers:{"Content-Type":"application/json","X-QA-Pairing":pairing},body:JSON.stringify({url:project.url,authorized:true}),signal:AbortSignal.timeout(90000)});
+      const data=await response.json();if(!response.ok)throw new Error(data.error);setPrivateResult(data);
+    }catch(e){setPrivateError(e.message+" — Check the local agent and browser local-network permission.");}finally{setPrivateBusy(false);}
+  }
   const [approved,setApproved]=useState([]);
   const [approvalBusy,setApprovalBusy]=useState(null);
   const [authorization,setAuthorization]=useState({});
@@ -99,6 +114,16 @@ export default function QAStudio() {
     <h1 className="text-4xl font-bold">QA Studio</h1>
     <p className="text-slate-400">Automated browser regression · Restricted pilot</p>
     <section className="bg-slate-900 rounded-2xl p-6 space-y-4"><h2 className="text-xl font-bold">Application projects</h2><form onSubmit={addProject} className="space-y-3"><input required maxLength={100} value={name} onChange={e=>setName(e.target.value)} placeholder="Application name" aria-label="Application name" className="block w-full bg-slate-800 p-3 rounded-xl"/><input required type="url" maxLength={2048} value={website} onChange={e=>setWebsite(e.target.value)} placeholder="https://example.com/" aria-label="Application URL" className="block w-full bg-slate-800 p-3 rounded-xl"/><select aria-label="Environment" value={environment} onChange={e=>setEnvironment(e.target.value)} className="bg-slate-800 p-3 rounded-xl">{["QA","UAT","DEV"].map(v=><option key={v}>{v}</option>)}</select><button disabled={saving} className="ml-3 bg-cyan-400 text-slate-950 rounded-xl p-3">{saving?"Saving…":"Create project"}</button></form>{projectError&&<p role="alert" className="text-red-400">{projectError}</p>}{projects.map(p=><div key={p.id} className="border border-slate-700 rounded-xl p-3"><strong>{p.name}</strong><p className="break-all">{p.url}</p><p>{p.environment} · {targets.includes(p.url)?"Approved for public testing":approved.includes(p.id)?"Authorization recorded · isolated runner required":"Pending target approval"}</p>{!targets.includes(p.url)&&!approved.includes(p.id)&&<div className="space-y-2 my-3"><label className="flex gap-2 items-start"><input type="checkbox" checked={Boolean(authorization[p.id])} onChange={e=>setAuthorization(old=>({...old,[p.id]:e.target.checked}))}/>I confirm my organization has authorized testing of this environment.</label><button disabled={!authorization[p.id]||approvalBusy!==null} onClick={()=>approveProject(p.id)} className="bg-cyan-400 text-slate-950 rounded-lg px-3 py-2 disabled:opacity-50">{approvalBusy===p.id?"Verifying…":"Verify and record approval"}</button></div>}{targets.includes(p.url)&&<button disabled={busy||Boolean(active)} onClick={()=>{setTarget(p.url);setSuite("public");}} className="text-cyan-400 mr-4">Select project</button>}<button onClick={()=>removeProject(p.id)} className="text-red-400">Remove project</button></div>)}</section>
+    <section className="bg-slate-900 rounded-2xl p-6 space-y-4">
+      <h2 className="text-xl font-bold">Private application testing</h2>
+      <p className="text-slate-400">Connect an organization-approved local agent. Results remain in this browser tab.</p>
+      <select aria-label="Private project" value={privateProject} onChange={e=>{setPrivateProject(e.target.value);setPrivateConsent(false);setPrivateResult(null);}} disabled={privateBusy} className="block w-full bg-slate-800 p-3 rounded-xl"><option value="">Select authorized project</option>{projects.filter(p=>approved.includes(p.id)).map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select>
+      <input aria-label="Agent pairing code" type="password" autoComplete="off" value={pairing} onChange={e=>setPairing(e.target.value)} placeholder="Local agent pairing code" className="block w-full bg-slate-800 p-3 rounded-xl"/>
+      <label className="flex gap-2"><input type="checkbox" checked={privateConsent} onChange={e=>setPrivateConsent(e.target.checked)}/>Authorized read-only testing with non-confidential test data</label>
+      <button disabled={privateBusy||!privateProject||!privateConsent||!pairing} onClick={runPrivate} className="bg-cyan-400 text-slate-950 rounded-xl px-4 py-3 disabled:opacity-50">{privateBusy?"Running private browser…":"Start private testing"}</button>
+      {privateError&&<p role="alert" className="text-red-400">{privateError}</p>}
+      {privateResult&&<div className="space-y-3"><h3 className="font-bold">Private execution report · {privateResult.duration}s</h3>{privateResult.cases.map(c=><div key={c.id} className="border border-slate-700 rounded-xl p-3"><strong>{c.id} · {c.title} · {c.status}</strong><p>{c.actual}</p></div>)}<p>Discovered controls: {privateResult.fields.length} · Console errors: {privateResult.errors.length} · HTTP errors: {privateResult.network.length}</p>{privateResult.network.map((n,i)=><p key={i}>{n.status} {n.path}</p>)}{privateResult.screenshot&&<img alt="Private execution screenshot" className="w-full rounded-xl" src={"data:image/jpeg;base64,"+privateResult.screenshot}/>}<button className="border rounded-xl p-3" onClick={()=>{const u=URL.createObjectURL(new Blob([JSON.stringify(privateResult,null,2)],{type:"application/json"}));const a=document.createElement("a");a.href=u;a.download="private-qa-report.json";a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);}}>Download private report</button></div>}
+    </section>
     <section className="bg-slate-900 rounded-2xl p-6 space-y-4">
       <h2 className="text-xl font-bold">Application configuration</h2>
       <label className="block">Approved application<select disabled={busy||Boolean(active)} value={target} onChange={e=>{setTarget(e.target.value);setSuite("public");}} className="block w-full bg-slate-800 p-3 rounded-xl">{targets.map(t=><option key={t}>{t}</option>)}</select></label>
