@@ -7,6 +7,13 @@ on:
         description: AutoMind execution identifier
         required: false
         type: string
+      suite:
+        type: choice
+        options: [regression, public]
+        default: regression
+      target_url:
+        type: string
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -16,6 +23,8 @@ jobs:
   regression:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      QA_TARGET_URL: ${{ inputs.target_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,11 +36,17 @@ jobs:
         id: browser
         run: npx playwright install --with-deps chromium
       - name: AUTH-001
-        if: steps.browser.outcome == 'success'
+        if: inputs.suite == 'regression' && steps.browser.outcome == 'success'
         run: npx playwright test --config=qa/playwright.config.cjs --grep AUTH-001 --reporter=list --output=test-results/auth
       - name: NAV-001
-        if: always() && steps.browser.outcome == 'success' && !cancelled()
+        if: always() && inputs.suite == 'regression' && steps.browser.outcome == 'success' && !cancelled()
         run: npx playwright test --config=qa/playwright.config.cjs --grep NAV-001 --reporter=list --output=test-results/nav
+      - name: WEB-001
+        if: inputs.suite == 'public' && steps.browser.outcome == 'success'
+        run: npx playwright test --config=qa/playwright.config.cjs --grep WEB-001 --reporter=list --output=test-results/web1
+      - name: WEB-002
+        if: always() && inputs.suite == 'public' && steps.browser.outcome == 'success' && !cancelled()
+        run: npx playwright test --config=qa/playwright.config.cjs --grep WEB-002 --reporter=list --output=test-results/web2
       - name: Upload evidence
         if: always()
         uses: actions/upload-artifact@v4
