@@ -31,6 +31,7 @@ export default function Dashboard() {
   }
 
   const tools = [
+      { icon: <FileText className="w-8 h-8" />, title: "QA Studio", path: "/qa-studio", desc: "Execute browser regression tests and review test evidence." },
       {
         icon: <Bot className="w-8 h-8" />,
         title: "AI Chatbots",
