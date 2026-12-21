@@ -17,6 +17,9 @@ export default function QAStudio() {
   const [pairing,setPairing]=useState("");
   const [privateProject,setPrivateProject]=useState("");
   const [privateConsent,setPrivateConsent]=useState(false);
+  const [privateMode,setPrivateMode]=useState("smoke");
+  const [loginText,setLoginText]=useState("Sign in to your account");
+  const [successText,setSuccessText]=useState("");
   const [privateBusy,setPrivateBusy]=useState(false);
   const [privateResult,setPrivateResult]=useState(null);
   const [privateError,setPrivateError]=useState("");
@@ -25,7 +28,7 @@ export default function QAStudio() {
     if(!project||!privateConsent||!approved.includes(project.id))return;
     setPrivateBusy(true);setPrivateError("");setPrivateResult(null);
     try{
-      const response=await fetch("http://127.0.0.1:8765/run",{method:"POST",headers:{"Content-Type":"application/json","X-QA-Pairing":pairing},body:JSON.stringify({url:project.url,authorized:true}),signal:AbortSignal.timeout(120000)});
+      const response=await fetch("http://127.0.0.1:8765/run",{method:"POST",headers:{"Content-Type":"application/json","X-QA-Pairing":pairing},body:JSON.stringify({url:project.url,authorized:true,mode:privateMode,loginText,successText}),signal:AbortSignal.timeout(privateMode==="login"?360000:120000)});
       const data=await response.json();if(!response.ok)throw new Error(data.error);setPrivateResult(data);
     }catch(e){setPrivateError(e.message+" — Check the local agent and browser local-network permission.");}finally{setPrivateBusy(false);}
   }
@@ -119,8 +122,10 @@ export default function QAStudio() {
       <p className="text-slate-400">Connect an organization-approved local agent. Results remain in this browser tab.</p>
       <select aria-label="Private project" value={privateProject} onChange={e=>{setPrivateProject(e.target.value);setPrivateConsent(false);setPrivateResult(null);}} disabled={privateBusy} className="block w-full bg-slate-800 p-3 rounded-xl"><option value="">Select authorized project</option>{projects.filter(p=>approved.includes(p.id)).map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select>
       <input aria-label="Agent pairing code" type="password" autoComplete="off" value={pairing} onChange={e=>setPairing(e.target.value)} placeholder="Local agent pairing code" className="block w-full bg-slate-800 p-3 rounded-xl"/>
-      <label className="flex gap-2"><input type="checkbox" checked={privateConsent} onChange={e=>setPrivateConsent(e.target.checked)}/>Authorized read-only testing with non-confidential test data</label>
-      <button disabled={privateBusy||!privateProject||!privateConsent||!pairing} onClick={runPrivate} className="bg-cyan-400 text-slate-950 rounded-xl px-4 py-3 disabled:opacity-50">{privateBusy?"Running private browser…":"Start private testing"}</button>
+      <label className="block">Execution mode<select value={privateMode} disabled={privateBusy} onChange={e=>{setPrivateMode(e.target.value);setPrivateConsent(false);setPrivateResult(null);}} className="block w-full bg-slate-800 p-3 rounded-xl"><option value="smoke">Read-only smoke assessment</option><option value="login">Assisted login and logout sanity</option></select></label>
+      {privateMode==="login"&&<div className="space-y-3"><label className="block">Exact visible login heading<input maxLength={100} value={loginText} onChange={e=>setLoginText(e.target.value)} disabled={privateBusy} className="block w-full bg-slate-800 p-3 rounded-xl"/></label><label className="block">Exact text visible only after login<input maxLength={100} value={successText} onChange={e=>setSuccessText(e.target.value)} disabled={privateBusy} placeholder="Enter a known dashboard heading" className="block w-full bg-slate-800 p-3 rounded-xl"/></label><p className="text-sm text-amber-300">Chrome opens locally. Enter one approved test account there, then log out using the application after the agent verifies the dashboard. No payment or other business actions. Authenticated screenshots and sensitive logs are intentionally omitted.</p></div>}
+      <label className="flex gap-2"><input type="checkbox" checked={privateConsent} disabled={privateBusy} onChange={e=>setPrivateConsent(e.target.checked)}/>{privateMode==="login"?"I authorize one test login and logout on this QA environment using synthetic data":"Authorized read-only testing with non-confidential test data"}</label>
+      <button disabled={privateBusy||!privateProject||!privateConsent||!pairing||(privateMode==="login"&&(!loginText.trim()||!successText.trim()))} onClick={runPrivate} className="bg-cyan-400 text-slate-950 rounded-xl px-4 py-3 disabled:opacity-50">{privateBusy?(privateMode==="login"?"Waiting for local login / logout…":"Running private browser…"):"Start private testing"}</button>
       {privateError&&<p role="alert" className="text-red-400">{privateError}</p>}
       {privateResult&&<div className="space-y-4">
         <h3 className="font-bold text-xl">Private execution report · {privateResult.duration}s</h3>
