@@ -1,14 +1,16 @@
 
 import { useState } from "react";
-import { supabase } from "../supabaseClient";
+import { supabase, setRememberMe } from "../supabaseClient";
 import { useNavigate } from "react-router-dom";
 
 export default function Login() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [remember, setRemember] = useState(false);
   const navigate = useNavigate();
 
   async function handleGoogleLogin() {
+  setRememberMe(remember);
   const { error } = await supabase.auth.signInWithOAuth({
     provider: "google",
     options: {
@@ -23,6 +25,7 @@ export default function Login() {
 
   async function handleLogin(e) {
     e.preventDefault();
+    setRememberMe(remember);
 
     const { error } = await supabase.auth.signInWithPassword({
       email,
@@ -71,6 +74,10 @@ export default function Login() {
             onChange={(e) => setPassword(e.target.value)}
           />
 
+          <label className="flex items-center gap-2 text-slate-300">
+            <input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} />
+            Remember me on this device
+          </label>
           <button
             type="submit"
             className="w-full bg-cyan-400 text-slate-950 py-4 rounded-2xl font-bold hover:bg-cyan-300 transition"
