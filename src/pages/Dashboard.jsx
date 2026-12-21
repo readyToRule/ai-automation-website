@@ -21,7 +21,7 @@ export default function Dashboard() {
     if (loggingOut) return;
     setLoggingOut(true);
     try {
-      const { error } = await supabase.auth.signOut();
+      const { error } = await supabase.auth.signOut({ scope: "local" });
       if (error) throw error;
       navigate("/", { replace: true });
     } catch {
