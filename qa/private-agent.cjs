@@ -3,15 +3,57 @@ const http=require("node:http");
 const crypto=require("node:crypto");
 const {chromium}=require("@playwright/test");
 const ORIGIN="https://ai-automation-website-puce.vercel.app";
+const fs=require("node:fs");
+const path=require("node:path");
+const {spawnSync}=require("node:child_process");
+const credentialFile=path.join(process.env.LOCALAPPDATA||require("node:os").homedir(),"AutoMindQA","test-account.dpapi");
+function powershell(script,interactive=false){
+  if(process.platform!=="win32")throw Error("Persistent credential setup is currently supported on Windows only.");
+  const result=spawnSync("powershell.exe",["-NoProfile","-NonInteractive", "-EncodedCommand",Buffer.from(script,"utf16le").toString("base64")],{
+    env:{...process.env,QA_LOCAL_CREDENTIAL_FILE:credentialFile},encoding:"utf8",stdio:interactive?"inherit":["ignore","pipe","pipe"],windowsHide:!interactive,timeout:interactive?300000:15000
+  });
+  if(result.error||result.status!==0)throw Error("Windows credential operation failed.");
+  return result.stdout;
+}
+const dpapiHeader="Add-Type -AssemblyName System.Security; $ErrorActionPreference='Stop'; $file=$env:QA_LOCAL_CREDENTIAL_FILE; ";
+if(process.argv.includes("--setup-account")){
+  try{
+    // Prompt on the workstation, never via command-line arguments or the cloud.
+    const setup=dpapiHeader+[
+      '$origin=Read-Host "Authorized application HTTPS origin (no trailing slash)"',
+      '$uri=[Uri]$origin; if($uri.Scheme -ne "https" -or $uri.GetLeftPart([UriPartial]::Authority) -cne $origin -or $uri.UserInfo){throw "Invalid origin"}',
+      '$corporate=Read-Host "Test Corporate ID (blank if not required)"',
+      '$user=Read-Host "Test User ID"',
+      '$secure=Read-Host "Test Password" -AsSecureString',
+      '$ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)',
+      'try { $password=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr); if(!$user -or !$password){throw "User and password required"}; $json=@{origin=$origin;corporate=$corporate;user=$user;password=$password}|ConvertTo-Json -Compress; $bytes=[Text.Encoding]::UTF8.GetBytes($json); $cipher=[Security.Cryptography.ProtectedData]::Protect($bytes,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))|Out-Null; [IO.File]::WriteAllBytes($file,$cipher); Write-Host "Test account saved for this Windows user." } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }'
+    ].join("\n");
+    // Read-Host requires an interactive PowerShell process.
+    const result=spawnSync("powershell.exe",["-NoProfile","-EncodedCommand",Buffer.from(setup,"utf16le").toString("base64")],{env:{...process.env,QA_LOCAL_CREDENTIAL_FILE:credentialFile},stdio:"inherit",timeout:300000});
+    if(result.error||result.status!==0)throw Error("Credential setup failed");
+    process.exit(0);
+  }catch{console.error("Test account setup failed. Use an approved Windows workstation.");process.exit(1);}
+}
+if(process.argv.includes("--clear-account")){
+  try{fs.rmSync(credentialFile,{force:true});console.log("Saved test account removed.");process.exit(0);}catch{console.error("Unable to remove saved account.");process.exit(1);}
+}
+function loadAccount(){
+  if(!fs.existsSync(credentialFile))return null;
+  const output=powershell(dpapiHeader+'$cipher=[IO.File]::ReadAllBytes($file); $bytes=[Security.Cryptography.ProtectedData]::Unprotect($cipher,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::OutputEncoding=[Text.Encoding]::UTF8; [Console]::Write([Text.Encoding]::UTF8.GetString($bytes))');
+  return JSON.parse(output.replace(/^\uFEFF/,""));
+}
+
 const token=crypto.randomBytes(24).toString("hex");
 let busy=false;
-const localOrigin=process.env.QA_AUTHORIZED_ORIGIN||"";
+const savedAccount=loadAccount();
+const localOrigin=process.env.QA_AUTHORIZED_ORIGIN||savedAccount?.origin||"";
 const approvedDependencies=new Set((process.env.QA_DEPENDENCY_ORIGINS||"").split(",").map(s=>s.trim()).filter(Boolean));
 function originOnly(value){const u=new URL(value);if(u.protocol!=="https:"||u.origin!==value)throw Error("Expected exact HTTPS origin");return u.origin;}
 if(localOrigin)originOnly(localOrigin);
 for(const origin of approvedDependencies)originOnly(origin);
 console.log("AutoMind private agent: pairing code "+token);
 console.log("Keep this terminal open. Only approved QA environments may be tested.");
+console.log(savedAccount?"Saved test account loaded for "+savedAccount.origin:"No saved test account. Run node qa/private-agent.cjs --setup-account once.");
 http.createServer(async(req,res)=>{
   if(req.headers.origin!==ORIGIN||req.headers.host!=="127.0.0.1:8765"){res.writeHead(403).end();return;}
   res.setHeader("Access-Control-Allow-Origin",ORIGIN);
@@ -60,7 +102,7 @@ http.createServer(async(req,res)=>{
       const profile=automatic?data.profile:null;
       const validText=v=>typeof v==="string"&&v.trim().length>0&&v.length<=120;
       if(automatic&&(!profile||!Array.isArray(profile.fields)||profile.fields.length<1||profile.fields.length>4||profile.fields.some(f=>!f||!validText(f.placeholder)||!["corporate","user","password"].includes(f.secret))||new Set(profile.fields.map(f=>f.placeholder)).size!==profile.fields.length||profile.fields.filter(f=>f.secret==="password").length!==1||!validText(profile.submit)||!validText(profile.logout)||!Array.isArray(profile.checks)||profile.checks.length>20||profile.checks.some(v=>!validText(v))))throw Error("Invalid automated login profile");
-      const secrets={corporate:process.env.QA_TEST_CORPORATE_ID,user:process.env.QA_TEST_USER_ID,password:process.env.QA_TEST_PASSWORD};
+      const secrets=savedAccount?.origin===url.origin?savedAccount:{corporate:process.env.QA_TEST_CORPORATE_ID,user:process.env.QA_TEST_USER_ID,password:process.env.QA_TEST_PASSWORD};
       if(automatic&&profile.fields.some(f=>!secrets[f.secret])){send(422,{error:"Local test credentials are missing. Configure the approved test account on the agent."});return;}
       const exactVisible=text=>page.getByText(text,{exact:true}).filter({visible:true});
       const buttonText=text=>page.getByRole("button",{name:text,exact:true}).or(page.getByText(text,{exact:true})).filter({visible:true});
