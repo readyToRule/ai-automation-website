@@ -13,6 +13,28 @@ async function request(path, options={}) {
   return data;
 }
 export default function QAStudio() {
+  const [projects,setProjects]=useState([]);
+  const [projectError,setProjectError]=useState("");
+  const [name,setName]=useState("");
+  const [website,setWebsite]=useState("");
+  const [environment,setEnvironment]=useState("QA");
+  const [saving,setSaving]=useState(false);
+  const [evidenceBusy,setEvidenceBusy]=useState(false);
+  useEffect(()=>{let alive=true;supabase.from("qa_projects").select("id,name,url,environment").order("created_at",{ascending:false}).then(({data,error})=>{if(!alive)return;if(error)setProjectError("Project storage is not available yet.");else setProjects(data||[]);});return()=>{alive=false;};},[]);
+  async function addProject(e){
+    e.preventDefault();setProjectError("");setSaving(true);
+    try{
+      const u=new URL(website.trim());
+      if(u.protocol!=="https:"||u.username||u.password||u.port||u.search||u.hash||!u.hostname.includes("."))throw new Error("Enter a public HTTPS URL without credentials or query parameters.");
+      const {data,error}=await supabase.from("qa_projects").insert({name:name.trim(),url:u.href,environment}).select("id,name,url,environment").single();
+      if(error)throw new Error("Unable to save project. Check project storage or duplicate URL.");
+      setProjects(old=>[data,...old]);setName("");setWebsite("");
+    }catch(e){setProjectError(e.message);}finally{setSaving(false);}
+  }
+  async function removeProject(id){
+    const {error}=await supabase.from("qa_projects").delete().eq("id",id);
+    if(error)setProjectError("Unable to remove project.");else setProjects(old=>old.filter(p=>p.id!==id));
+  }
   const [targets,setTargets]=useState(["https://ai-automation-website-puce.vercel.app/"]);
   const [target,setTarget]=useState(targets[0]);
   const [suite,setSuite]=useState("regression");
@@ -49,6 +71,16 @@ export default function QAStudio() {
   const blocked=cases.filter(c=>c.status==="blocked").length;
   const duration=result?.finishedAt&&result?.startedAt?Math.max(0,Math.round((Date.parse(result.finishedAt)-Date.parse(result.startedAt))/1000)):null;
   const active=run&&result?.status!=="completed";
+  async function downloadEvidence(){
+    setEvidenceBusy(true);setError("");
+    try{
+      const {data:{session}}=await supabase.auth.getSession();
+      if(!session)throw new Error("Please sign in again.");
+      const response=await fetch(API+"/qa/runs/"+run.id+"/evidence",{headers:{Authorization:"Bearer "+session.access_token,"X-QA-Ticket":run.ticket,"X-QA-Suite":run.suite},signal:AbortSignal.timeout(60000)});
+      if(!response.ok){const data=await response.json();throw new Error(data.error||"Evidence unavailable.");}
+      const url=URL.createObjectURL(await response.blob());const a=document.createElement("a");a.href=url;a.download="qa-evidence-"+result.runNumber+".zip";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }catch(e){setError(e.message);}finally{setEvidenceBusy(false);}
+  }
   function download(){
     const url=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:"application/json"}));
     const a=document.createElement("a");a.href=url;a.download="qa-regression-"+result.runNumber+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -57,6 +89,7 @@ export default function QAStudio() {
     <Link to="/dashboard" className="text-cyan-400">← Dashboard</Link>
     <h1 className="text-4xl font-bold">QA Studio</h1>
     <p className="text-slate-400">Automated browser regression · Restricted pilot</p>
+    <section className="bg-slate-900 rounded-2xl p-6 space-y-4"><h2 className="text-xl font-bold">Application projects</h2><form onSubmit={addProject} className="space-y-3"><input required maxLength={100} value={name} onChange={e=>setName(e.target.value)} placeholder="Application name" aria-label="Application name" className="block w-full bg-slate-800 p-3 rounded-xl"/><input required type="url" maxLength={2048} value={website} onChange={e=>setWebsite(e.target.value)} placeholder="https://example.com/" aria-label="Application URL" className="block w-full bg-slate-800 p-3 rounded-xl"/><select aria-label="Environment" value={environment} onChange={e=>setEnvironment(e.target.value)} className="bg-slate-800 p-3 rounded-xl">{["QA","UAT","DEV"].map(v=><option key={v}>{v}</option>)}</select><button disabled={saving} className="ml-3 bg-cyan-400 text-slate-950 rounded-xl p-3">{saving?"Saving…":"Create project"}</button></form>{projectError&&<p role="alert" className="text-red-400">{projectError}</p>}{projects.map(p=><div key={p.id} className="border border-slate-700 rounded-xl p-3"><strong>{p.name}</strong><p className="break-all">{p.url}</p><p>{p.environment} · {targets.includes(p.url)?"Approved for public testing":"Pending target approval"}</p>{targets.includes(p.url)&&<button disabled={busy||Boolean(active)} onClick={()=>{setTarget(p.url);setSuite("public");}} className="text-cyan-400 mr-4">Select project</button>}<button onClick={()=>removeProject(p.id)} className="text-red-400">Remove project</button></div>)}</section>
     <section className="bg-slate-900 rounded-2xl p-6 space-y-4">
       <h2 className="text-xl font-bold">Application configuration</h2>
       <label className="block">Approved application<select disabled={busy||Boolean(active)} value={target} onChange={e=>{setTarget(e.target.value);setSuite("public");}} className="block w-full bg-slate-800 p-3 rounded-xl">{targets.map(t=><option key={t}>{t}</option>)}</select></label>
@@ -75,6 +108,7 @@ export default function QAStudio() {
       {result?.stages?.length>0&&<section className="space-y-2"><h3 className="font-bold">Execution stages</h3>{result.stages.filter(s=>s.conclusion!=="skipped").map((s,i)=><div key={i} className="flex justify-between gap-4 text-sm border-b border-slate-700 py-2"><span>{s.name}</span><span>{s.conclusion||s.status}</span></div>)}</section>}
       {duration!==null&&<p>Workflow duration: {duration}s</p>}
       {result?.status==="completed"&&<button onClick={download} className="border border-cyan-400 rounded-xl px-4 py-2">Download results (JSON)</button>}
+      {result?.status==="completed"&&<button disabled={evidenceBusy} onClick={downloadEvidence} className="ml-3 border border-cyan-400 rounded-xl px-4 py-2">{evidenceBusy?"Retrieving evidence…":"Download evidence (ZIP)"}</button>}
       <p className="text-sm text-slate-400">Results reflect actual runner step outcomes. Keep this page open during execution. Screenshot viewing and persistent history are not enabled yet.</p>
     </section>
   </div></main>;
