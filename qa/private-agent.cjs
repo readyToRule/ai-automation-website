@@ -5,6 +5,11 @@ const {chromium}=require("@playwright/test");
 const ORIGIN="https://ai-automation-website-puce.vercel.app";
 const token=crypto.randomBytes(24).toString("hex");
 let busy=false;
+const localOrigin=process.env.QA_AUTHORIZED_ORIGIN||"";
+const approvedDependencies=new Set((process.env.QA_DEPENDENCY_ORIGINS||"").split(",").map(s=>s.trim()).filter(Boolean));
+function originOnly(value){const u=new URL(value);if(u.protocol!=="https:"||u.origin!==value)throw Error("Expected exact HTTPS origin");return u.origin;}
+if(localOrigin)originOnly(localOrigin);
+for(const origin of approvedDependencies)originOnly(origin);
 console.log("AutoMind private agent: pairing code "+token);
 console.log("Keep this terminal open. Only approved QA environments may be tested.");
 http.createServer(async(req,res)=>{
@@ -23,9 +28,69 @@ http.createServer(async(req,res)=>{
     let raw="";for await(const chunk of req){raw+=chunk;if(raw.length>8192)throw Error("Request too large");}
     const data=JSON.parse(raw),url=new URL(data.url);
     if(data.authorized!==true||url.protocol!=="https:"||url.username||url.password||url.search||url.hash)throw Error("Approved HTTPS target required");
-    browser=await chromium.launch({channel:process.env.QA_BROWSER_CHANNEL||"chrome",headless:true,timeout:15000});
+    const authMode=data.mode==="login";
+    if(authMode&&(!localOrigin||url.origin!==localOrigin))throw Error("Local administrator must approve this exact origin");
+    const marker=typeof data.successText==="string"?data.successText.trim():"";
+    const loginText=typeof data.loginText==="string"?data.loginText.trim():"";
+    if(authMode&&(!marker||marker.length>100||!loginText||loginText.length>100||marker.toLowerCase()===loginText.toLowerCase()))throw Error("Configure distinct login and dashboard markers");
+    browser=await chromium.launch({channel:process.env.QA_BROWSER_CHANNEL||"chrome",headless:!authMode,timeout:15000});
     const context=await browser.newContext({serviceWorkers:"block",acceptDownloads:false});
     const page=await context.newPage();
+    // No credential collection, storage state, trace or authenticated screenshot.
+    // The operator performs login/logout in the visible browser; no scripted mutations.
+    if(authMode){
+      const started=Date.now(),cases=[],errors=[],network=[],blocked=[],transport=[];
+      const add=(id,title,expected,status,actual)=>cases.push({id,title,expected,status,actual});
+      const requestLabel=q=>{try{return new URL(q.url()).origin;}catch{return "unknown";}};
+      await context.route("**/*",route=>{
+        const q=route.request();let dest;try{dest=new URL(q.url());}catch{return route.abort();}
+        const same=dest.origin===url.origin;
+        const permitted=same&&["GET","HEAD","POST","OPTIONS"].includes(q.method())||
+          !q.isNavigationRequest()&&approvedDependencies.has(dest.origin)&&["GET","HEAD","OPTIONS"].includes(q.method());
+        if(permitted)return route.continue();
+        if(blocked.length<50)blocked.push({path:dest.origin,method:q.method(),reason:"Outside locally authorized login scope"});
+        return route.abort();
+      });
+      await context.routeWebSocket("**/*",ws=>ws.close());
+      page.on("pageerror",()=>{if(errors.length<50)errors.push({kind:"exception",message:"Uncaught browser exception"});});
+      page.on("console",m=>{if(m.type()==="error"&&errors.length<50)errors.push({kind:"console",message:"Browser console error (content omitted for privacy)"});});
+      page.on("response",r=>{if(r.status()>=400&&network.length<50)network.push({status:r.status(),path:requestLabel(r)});});
+      page.on("requestfailed",q=>{if(transport.length<50)transport.push({path:requestLabel(q),reason:q.failure()?.errorText||"Request failed"});});
+      let available=false,loginReady=false,authenticated=false,loggedOut=false;
+      try{const response=await page.goto(url.href,{waitUntil:"domcontentloaded",timeout:30000});available=Boolean(response?.ok());add("WEB-001","Application availability","Successful HTTP response",available?"passed":"failed","HTTP "+(response?.status()||"unknown"));}
+      catch{add("WEB-001","Application availability","Successful HTTP response","inconclusive","Navigation failed or timed out");}
+      if(available){
+        try{await page.getByText(loginText,{exact:true}).filter({visible:true}).first().waitFor({state:"visible",timeout:30000});
+          await page.locator('input[type=password]').filter({visible:true}).first().waitFor({state:"visible",timeout:10000});
+          await page.locator('input[type=password]').filter({visible:true}).first().click({trial:true,timeout:15000});loginReady=true;}catch{}
+      }
+      add("LOGIN-001","Login readiness","Login marker and actionable password field",loginReady?"passed":"blocked",loginReady?"Login screen ready":"Login screen not ready; check blocked requests");
+      if(loginReady){
+        console.log("Complete one authorized test login in the opened Chrome window. Do not perform transactions.");
+        try{
+          const success=page.getByText(marker,{exact:true}).filter({visible:true}).first();
+          if(!await success.isVisible()){
+            await success.waitFor({state:"visible",timeout:120000});
+            await page.locator('input[type=password]').filter({visible:true}).first().waitFor({state:"hidden",timeout:15000});
+            authenticated=new URL(page.url()).origin===url.origin;
+          }
+        }catch{}
+      }
+      add("LOGIN-005","Assisted valid login","Configured post-login marker visible and password field hidden",authenticated?"passed":loginReady?"inconclusive":"blocked",authenticated?"Expected post-login marker observed":"Login not verified; check credentials, MFA or expected marker");
+      if(authenticated){
+        console.log("Dashboard marker verified. Use the application's Logout action now.");
+        try{await page.getByText(marker,{exact:true}).filter({visible:true}).first().waitFor({state:"hidden",timeout:90000});
+          await page.getByText(loginText,{exact:true}).filter({visible:true}).first().waitFor({state:"visible",timeout:15000});
+          await page.locator('input[type=password]').filter({visible:true}).first().waitFor({state:"visible",timeout:15000});
+          loggedOut=new URL(page.url()).origin===url.origin;}catch{}
+      }
+      add("SESSION-001","Assisted logout","Return to login screen after dashboard disappears",loggedOut?"passed":authenticated?"inconclusive":"blocked",loggedOut?"Login screen returned; server session revocation not tested":"Logout not verified");
+      add("ERR-001","Console diagnostics","No observed browser errors",errors.length?"inconclusive":loginReady?"passed":"blocked",errors.length+" console errors");
+      add("API-001","HTTP diagnostics","No unexpected HTTP errors",network.length||blocked.length||transport.length?"inconclusive":loginReady?"passed":"blocked",network.length+" HTTP errors; "+blocked.length+" policy restrictions");
+      for(const [id,title] of [["FIELD-001","Mandatory field validation"],["NAV-001","Authenticated navigation"],["FUNC-001","Banking business functions"]])add(id,title,"Approved executable scenario","not_tested","Not executed in assisted login mode");
+      send(200,{version:3,verdict:"Assisted login/logout sanity — not a release sign-off",cases,fields:[],errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
+      return;
+    }
     const errors=[],network=[],blocked=[],transport=[];
     const safePath=value=>{try{return new URL(value).origin+new URL(value).pathname.replace(/[0-9a-f]{8,}/gi,"[redacted]").slice(0,200);}catch{return "unknown";}};
     const clean=value=>String(value).replace(/https?:\/\/[^\s]+/g,"[URL]").replace(/[A-Za-z0-9_-]{16,}/g,"[redacted]").slice(0,240);
@@ -53,6 +118,6 @@ http.createServer(async(req,res)=>{
     for(const [id,title] of [["FUNC-001","Business functionality"],["FIELD-001","Field validation"],["NAV-001","Navigation and broken links"]])cases.push({id,title,expected:"Approved scenario with explicit expected outcome",status:"not_tested",actual:"No approved executable scenario configured"});
     const screenshot=await page.screenshot({type:"jpeg",quality:55,timeout:5000}).then(b=>b.length<2000000?b.toString("base64"):null).catch(()=>null);
     send(200,{version:2,verdict:"Limited smoke assessment — not a release sign-off",cases,fields,errors,network,blocked,transport,screenshot,duration:Math.round((Date.now()-started)/1000)});
-  }catch(e){send(422,{error:"Private execution failed. Check Chromium installation, target access and configuration."});}
+  }catch(e){send(422,{error:"Private execution failed. Check Chrome, the locally approved origin, and login marker configuration."});}
   finally{if(browser)await browser.close().catch(()=>{});busy=false;}
 }).listen(8765,"127.0.0.1");
