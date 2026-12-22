@@ -79,13 +79,15 @@ http.createServer(async(req,res)=>{
     const marker=typeof data.successText==="string"?data.successText.trim():"";
     const loginText=typeof data.loginText==="string"?data.loginText.trim():"";
     if(authMode&&(!marker||marker.length>100||!loginText||loginText.length>100||marker.toLowerCase()===loginText.toLowerCase()))throw Error("Configure distinct login and dashboard markers");
-    browser=await chromium.launch({channel:process.env.QA_BROWSER_CHANNEL||"chrome",headless:process.env.QA_SHOW_BROWSER==="yes"?false:automatic||!authMode,timeout:60000});
+    const headless=process.env.QA_SHOW_BROWSER==="yes"?false:automatic||!authMode;
+    browser=await chromium.launch({channel:process.env.QA_BROWSER_CHANNEL||"chrome",headless,timeout:60000,...(!headless?{args:["--start-maximized"]}:{})});
     deadline=setTimeout(()=>{runExpired=true;console.warn("QA execution reached its overall time limit.");void browser.close().catch(()=>{});},WAIT.run);
-    const context=await browser.newContext({serviceWorkers:"block",acceptDownloads:false,viewport:{width:1600,height:1000},deviceScaleFactor:1});
+    const context=await browser.newContext({serviceWorkers:"block",acceptDownloads:false,...(headless?{viewport:{width:1366,height:768},deviceScaleFactor:1}:{viewport:null})});
     const page=await context.newPage();
     page.setDefaultTimeout(WAIT.control);
     page.setDefaultNavigationTimeout(WAIT.navigation);
-    // Local test credentials only; no storage state, trace or authenticated screenshot.
+    // Use native window dimensions in headed mode; never modify application zoom or CSS.
+    // Local test credentials only; screenshot evidence requires explicit synthetic-data consent.
     if(authMode){
       const started=Date.now(),cases=[],errors=[],network=[],blocked=[],transport=[],evidence=[];
       const runId=crypto.randomUUID();
@@ -325,7 +327,7 @@ http.createServer(async(req,res)=>{
       for(const [id,title] of [["FIELD-001","Custom mandatory, format and boundary validation"],["FUNC-001","Banking business functions"]])add(id,title,"Approved executable scenario","not_tested","Not executed in login sanity mode");
       const stepDescriptions={"WEB-001":"Open configured application URL; inspect document response","LOGIN-001":"Wait for login heading and trial-click password field","LOGIN-005":automatic?"Locate mapped fields; type saved test account using keyboard events; move focus out of each field; click sign in; check dashboard or explicit authentication rejection":"Observe operator login and verify dashboard marker","SESSION-001":automatic?"Click configured logout control; verify login heading and password field return":"Observe operator logout; verify login screen returns","ERR-001":"Observe console error events throughout execution","API-001":"Observe HTTP responses, blocked requests and transport failures"};
       for(const item of cases){item.steps=item.steps||stepDescriptions[item.id]||(item.id.startsWith("DASH-")?"Check exact configured dashboard text is visible":"No executable scenario configured");item.evidenceIds=evidence.filter(e=>e.caseIds.includes(item.id)).map(e=>e.id);if(["blocked","not_tested"].includes(item.status))item.executed=false;else item.executed=true;}
-      send(200,{version:10,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/navigation/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:discoveredFields,errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
+      send(200,{version:11,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/navigation/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:discoveredFields,errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
       return;
     }
     const errors=[],network=[],blocked=[],transport=[];
