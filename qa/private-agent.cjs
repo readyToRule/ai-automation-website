@@ -145,7 +145,7 @@ http.createServer(async(req,res)=>{
       }
       add("LOGIN-001","Login readiness","Login marker and actionable password field",loginReady?"passed":"blocked",loginReady?"Login screen ready":"Login screen not ready; check blocked requests");
       await capture("Login screen before credential entry",["WEB-001","LOGIN-001"]);
-      let loginStage="Login readiness",loginFailure="", submitted=false;
+      let loginStage="Login readiness",loginFailure="", submitted=false,authenticationRejected=false;
       const actionLog=[];
       const record=(step,status)=>actionLog.push({step,status,at:new Date().toISOString()});
       if(loginReady){
@@ -165,8 +165,11 @@ http.createServer(async(req,res)=>{
                 if((f.secret==="password")!==(type==="password"))throw Error("Unexpected field type");
                 assertOrigin();
                 loginStage="Fill "+f.secret+" field";
-                await field.fill(secrets[f.secret],{timeout:WAIT.control});
-                if(await field.inputValue()!==secrets[f.secret])throw Error("Field value not retained");
+                await field.click({timeout:WAIT.control});
+                await field.fill("",{timeout:WAIT.control});
+                await field.pressSequentially(secrets[f.secret],{delay:90,timeout:WAIT.control});
+                await field.press("Tab",{timeout:WAIT.control});
+                if(await field.inputValue()!==secrets[f.secret])throw Error("Field value not retained after blur");
                 record(loginStage,"passed");
               }
               assertOrigin();
@@ -175,13 +178,22 @@ http.createServer(async(req,res)=>{
               submitted=true;record(loginStage,"passed");
               loginStage="Wait for authenticated dashboard marker";
             }
-            await success.waitFor({state:"visible",timeout:WAIT.authentication});
+            const rejection=page.getByText("Authentication failed",{exact:true}).filter({visible:true}).first();
+            const outcome=await Promise.race([
+              success.waitFor({state:"visible",timeout:WAIT.authentication}).then(()=>"dashboard"),
+              rejection.waitFor({state:"visible",timeout:WAIT.authentication}).then(()=>"rejected")
+            ]);
+            if(outcome==="rejected"){
+              authenticationRejected=true;
+              loginFailure="Application displayed Authentication failed";
+              throw Error("Authentication rejected");
+            }
             await page.locator('input[type=password]').filter({visible:true}).first().waitFor({state:"hidden",timeout:WAIT.control});
             authenticated=new URL(page.url()).origin===url.origin;
           }
-        }catch(e){loginFailure=e.name==="TimeoutError"?"Timed out waiting for configured control or screen":"Control could not be safely operated";record(loginStage,"failed");}
+        }catch(e){if(!authenticationRejected)loginFailure=e.name==="TimeoutError"?"Timed out waiting for configured control or screen":"Control could not be safely operated";record(loginStage,"failed");}
       }
-      add("LOGIN-005",automatic?"Automated valid login":"Assisted valid login","Configured post-login marker visible and password field hidden",authenticated?"passed":loginReady?"inconclusive":"blocked",authenticated?"Expected post-login marker observed":"Login not verified at stage: "+loginStage+"; "+(loginFailure||"Expected screen not reached")+"; sign-in click completed: "+(submitted?"yes":"no"));
+      add("LOGIN-005",automatic?"Automated valid login":"Assisted valid login","Configured post-login marker visible and password field hidden",authenticated?"passed":authenticationRejected?"failed":loginReady?"inconclusive":"blocked",authenticated?"Expected post-login marker observed":"Login not verified at stage: "+loginStage+"; "+(loginFailure||"Expected screen not reached")+"; sign-in click completed: "+(submitted?"yes":"no"));
       if(automatic){
         if(authenticated)await capture("Authenticated dashboard",["LOGIN-005",...profile.checks.map((_,i)=>"DASH-"+String(i+1).padStart(3,"0"))]);
         else if(loginReady)await capture("Login verification unsuccessful",["LOGIN-005"]);
@@ -205,9 +217,9 @@ http.createServer(async(req,res)=>{
       add("ERR-001","Console diagnostics","No observed browser errors",errors.length?"inconclusive":loginReady?"passed":"blocked",errors.length+" console errors");
       add("API-001","HTTP diagnostics","No unexpected HTTP errors",network.length||blocked.length||transport.length?"inconclusive":loginReady?"passed":"blocked",network.length+" HTTP errors; "+blocked.length+" policy restrictions");
       for(const [id,title] of [["FIELD-001","Mandatory field validation"],["NAV-001","Authenticated navigation"],["FUNC-001","Banking business functions"]])add(id,title,"Approved executable scenario","not_tested","Not executed in login sanity mode");
-      const stepDescriptions={"WEB-001":"Open configured application URL; inspect document response","LOGIN-001":"Wait for login heading and trial-click password field","LOGIN-005":automatic?"Locate mapped fields; fill saved test account; click sign in; verify dashboard marker and hidden password field":"Observe operator login and verify dashboard marker","SESSION-001":automatic?"Click configured logout control; verify login heading and password field return":"Observe operator logout; verify login screen returns","ERR-001":"Observe console error events throughout execution","API-001":"Observe HTTP responses, blocked requests and transport failures"};
+      const stepDescriptions={"WEB-001":"Open configured application URL; inspect document response","LOGIN-001":"Wait for login heading and trial-click password field","LOGIN-005":automatic?"Locate mapped fields; type saved test account using keyboard events; move focus out of each field; click sign in; check dashboard or explicit authentication rejection":"Observe operator login and verify dashboard marker","SESSION-001":automatic?"Click configured logout control; verify login heading and password field return":"Observe operator logout; verify login screen returns","ERR-001":"Observe console error events throughout execution","API-001":"Observe HTTP responses, blocked requests and transport failures"};
       for(const item of cases){item.steps=stepDescriptions[item.id]||(item.id.startsWith("DASH-")?"Check exact configured dashboard text is visible":"No executable scenario configured");item.evidenceIds=evidence.filter(e=>e.caseIds.includes(item.id)).map(e=>e.id);if(["blocked","not_tested"].includes(item.status))item.executed=false;else item.executed=true;}
-      send(200,{version:7,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:[],errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
+      send(200,{version:8,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:[],errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
       return;
     }
     const errors=[],network=[],blocked=[],transport=[];
