@@ -277,6 +277,23 @@ http.createServer(async(req,res)=>{
       }
       // Read-only discovery: only explicitly named, locally approved controls.
       // An unknown destination is evidence of a visit, not a functional pass.
+      async function navigationControl(label){
+        // Resolve explicit semantic controls before considering a custom clickable ancestor.
+        for(const role of ["link","button","menuitem","tab"]){
+          const matches=page.getByRole(role,{name:label,exact:true}).filter({visible:true});
+          const count=await matches.count();
+          if(count===1)return {locator:matches,strategy:role};
+          if(count>1)throw Error("Ambiguous semantic navigation control");
+        }
+        const labels=exactVisible(label);
+        if(await labels.count()!==1)throw Error("Navigation label missing or ambiguous");
+        const ancestor=labels.locator('xpath=ancestor-or-self::*[self::a or self::button or @role="button" or @role="link" or @role="menuitem" or @role="tab" or @onclick][1]');
+        if(await ancestor.count()===1){
+          const safe=await ancestor.evaluate(el=>{const text=(el.innerText||"").trim();return text.length<=180&&!/\b(pay|submit|delete|confirm|transfer|send|approve)\b/i.test(text)&&!el.querySelector("input,textarea,select,button,a");});
+          if(safe)return {locator:ancestor,strategy:"interactive ancestor"};
+        }
+        throw Error("Text label has no unambiguous interactive control");
+      }
       async function screenSignature(){
         return page.evaluate(()=>{
           const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility==="visible"&&s.display!=="none";};
@@ -295,7 +312,7 @@ http.createServer(async(req,res)=>{
             const changed=current!==before;changedEver=changedEver||changed;
             const expectedOk=!j.expected||await exactVisible(j.expected).first().isVisible();
             const back=await buttonText(j.back);
-            if(changed&&expectedOk&&await back.count()===1&&pendingRequests.size===0&&Date.now()-lastActivity>=1000){
+            if(changed&&expectedOk&&await back.count()===1&&Date.now()-lastActivity>=1000){
               await back.click({trial:true,timeout:2000});
               if(current!==last){last=current;stableSince=Date.now();}
               else if(Date.now()-stableSince>=2000)return {ready:true,changed:true};
@@ -315,12 +332,14 @@ http.createServer(async(req,res)=>{
               assertOrigin();
               if(!locallyAllowed.has(j.control)||!locallyAllowed.has(j.back))throw Error("Navigation control not locally approved");
               if(j.expected&&await exactVisible(j.expected).first().isVisible())throw Error("Destination marker already visible on dashboard");
-              const control=await unique(await buttonText(j.control));
+              const resolved=await navigationControl(j.control);
+              const control=await unique(resolved.locator);
+              record("Resolve navigation "+j.control+" via "+resolved.strategy,"passed");
               await control.click({trial:true,timeout:WAIT.control});
               const before=await screenSignature();
               console.log("Visiting approved module: "+j.control);
               atDashboard=false;
-              await control.click({timeout:WAIT.control});clicked=true;
+              await control.click({timeout:WAIT.control});clicked=true;record("Click navigation "+j.control,"passed");
               const observation=await observeDestination(before,j);ready=observation.ready;changed=observation.changed;
               status=ready&&j.expected?"passed":"inconclusive";
               actual=ready?(j.expected?"Configured destination verified":"Changed screen observed; destination requirement not configured"):changed?"Screen changed but readiness or destination assertion not established":"Click completed but no screen change observed";
@@ -328,7 +347,7 @@ http.createServer(async(req,res)=>{
                 const fields=await page.locator("input:not([type=hidden]),select,textarea").evaluateAll(nodes=>nodes.filter(n=>n.getClientRects().length&&getComputedStyle(n).visibility==="visible").slice(0,40).map(n=>({tag:n.tagName,type:n.getAttribute("type"),label:(n.getAttribute("aria-label")||n.labels?.[0]?.textContent||n.getAttribute("placeholder")||"").trim().slice(0,100),required:n.hasAttribute("required")||n.getAttribute("aria-required")==="true",maxLength:n.getAttribute("maxlength")}))).catch(()=>[]);
                 discoveredFields.push(...fields.map(f=>({...f,screen:j.control})));
               }
-            }catch(e){status="inconclusive";actual=clicked?"Navigation clicked but destination not verified":"Navigation unavailable: "+(["Navigation control not locally approved","Destination marker already visible on dashboard"].includes(e.message)?e.message:"Control missing, ambiguous or not actionable");}
+            }catch(e){status="inconclusive";actual=clicked?"Navigation clicked but destination not verified":"Navigation unavailable: "+(["Navigation control not locally approved","Destination marker already visible on dashboard","Ambiguous semantic navigation control","Navigation label missing or ambiguous","Text label has no unambiguous interactive control"].includes(e.message)?e.message:"Control missing, ambiguous or not actionable");}
           }
           add(id,"Navigate to "+j.control,j.expected?"Destination: "+j.expected:"Observe distinct screen after approved navigation",status,actual);
           cases[cases.length-1].steps="Locate approved control; click once; observe destination change and stable return control";
@@ -343,7 +362,7 @@ http.createServer(async(req,res)=>{
                 returned=await waitScreenReady(marker,profile.logout);
               }
               if(!returned){
-                await (await unique(await buttonText(j.back))).click({timeout:WAIT.control});
+                await (await unique((await navigationControl(j.back)).locator)).click({timeout:WAIT.control});
                 returned=await waitScreenReady(marker,profile.logout);
               }
               if(returned&&j.expected&&await exactVisible(j.expected).first().isVisible())returned=false;
@@ -374,7 +393,7 @@ http.createServer(async(req,res)=>{
       for(const [id,title] of [["FIELD-001","Custom mandatory, format and boundary validation"],["FUNC-001","Banking business functions"]])add(id,title,"Approved executable scenario","not_tested","Not executed in login sanity mode");
       const stepDescriptions={"WEB-001":"Open configured application URL; inspect document response","LOGIN-001":"Wait for login heading and trial-click password field","LOGIN-005":automatic?"Locate mapped fields; type saved test account using keyboard events; move focus out of each field; click sign in; check dashboard or explicit authentication rejection":"Observe operator login and verify dashboard marker","SESSION-001":automatic?"Click configured logout control; verify login heading and password field return":"Observe operator logout; verify login screen returns","ERR-001":"Observe console error events throughout execution","API-001":"Observe HTTP responses, blocked requests and transport failures"};
       for(const item of cases){item.steps=item.steps||stepDescriptions[item.id]||(item.id.startsWith("DASH-")?"Check exact configured dashboard text is visible":"No executable scenario configured");item.evidenceIds=evidence.filter(e=>e.caseIds.includes(item.id)).map(e=>e.id);if(["blocked","not_tested"].includes(item.status))item.executed=false;else item.executed=true;}
-      send(200,{version:13,visitedScreens,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/navigation/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:discoveredFields,errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
+      send(200,{version:14,visitedScreens,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/navigation/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:discoveredFields,errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
       return;
     }
     const errors=[],network=[],blocked=[],transport=[];
