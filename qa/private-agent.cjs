@@ -126,7 +126,7 @@ http.createServer(async(req,res)=>{
       const journeys=automatic?(profile.journeys||[]):[];
       if(!Array.isArray(journeys)||journeys.length>8||journeys.some(j=>!j||!validText(j.control)||!validText(j.expected)||!validText(j.back)||j.expected===marker||j.control===profile.logout||j.back===profile.logout))throw Error("Invalid navigation configuration");
       // Explicit read-only navigation controls, never arbitrary action scripts.
-      const locallyAllowed=new Set((process.env.QA_NAVIGATION_LABELS||"Transaction Accounts,Savings Accounts,Loan/Lines/Cards,Settings,Mail Box,Dashboard,Filter").split(",").map(s=>s.trim()).filter(Boolean));
+      const locallyAllowed=new Set((process.env.QA_NAVIGATION_LABELS||"Transaction Accounts,Savings Accounts,Loan/Lines/Cards,Settings,Mail Box,Dashboard,Filter,Cancel").split(",").map(s=>s.trim()).filter(Boolean));
       const discoveredFields=[];
       const secrets=savedAccount?.origin===url.origin?savedAccount:{corporate:process.env.QA_TEST_CORPORATE_ID,user:process.env.QA_TEST_USER_ID,password:process.env.QA_TEST_PASSWORD};
       if(automatic&&profile.fields.some(f=>!secrets[f.secret])){send(422,{error:"Local test credentials are missing. Configure the approved test account on the agent."});return;}
@@ -177,7 +177,31 @@ http.createServer(async(req,res)=>{
           await page.locator('input[type=password]').filter({visible:true}).first().click({trial:true,timeout:WAIT.control});loginReady=true;}catch{}
       }
       add("LOGIN-001","Login readiness","Login marker and actionable password field",loginReady?"passed":"blocked",loginReady?"Login screen ready":"Login screen not ready; check blocked requests");
-      await capture(loginReady?"Login screen before credential entry":"Login readiness unsuccessful — diagnostic",["WEB-001","LOGIN-001"]);
+      await capture(loginReady?"Login screen before credential entry":"Login readiness unsuccessful — diagnostic",["WEB-001","LOGIN-001",...(automatic?[...profile.fields.map((_,i)=>"FIELD-"+String(i+101)),"FIELD-MASK"]:[])]);
+      // Inspect actual native constraints on blank login inputs, without submitting
+      // invalid credentials or triggering another authentication attempt.
+      if(automatic){
+        for(const [i,f] of profile.fields.entries()){
+          const id="FIELD-"+String(i+101);
+          let status="blocked",actual="Login screen unavailable";
+          if(loginReady&&!runExpired){
+            try{
+              const locator=await unique(page.getByPlaceholder(f.placeholder,{exact:true}).filter({visible:true}));
+              const state=await locator.evaluate(el=>({required:el.required===true,ariaRequired:el.getAttribute("aria-required")==="true",blank:el.value==="",missing:el.validity?.valueMissing===true,type:el.type,maxLength:el.maxLength}));
+              if(!state.blank){status="inconclusive";actual="Field was not blank; blank-value validation not assessed";}
+              else if(!state.required){status="not_tested";actual="No native required constraint; custom application validation requires a dedicated scenario";}
+              else {status=state.missing?"passed":"failed";actual=state.missing?"Blank input correctly has native valueMissing state":"Required blank input did not expose native valueMissing";}
+              discoveredFields.push({screen:"Login",label:f.secret,tag:"INPUT",type:state.type,required:state.required||state.ariaRequired,maxLength:state.maxLength>=0?state.maxLength:null});
+            }catch{status="inconclusive";actual="Input could not be uniquely inspected";}
+          }
+          add(id,"Native mandatory constraint: "+f.secret,"Blank required HTML input reports valueMissing",status,actual);
+          cases[cases.length-1].steps="Inspect blank input and native validity state; do not submit";
+        }
+        let masked=false,observed=false;
+        if(loginReady&&!runExpired){try{const f=profile.fields.find(f=>f.secret==="password");const locator=await unique(page.getByPlaceholder(f.placeholder,{exact:true}).filter({visible:true}));masked=(await locator.getAttribute("type"))==="password";observed=true;}catch{}}
+        add("FIELD-MASK","Password masking","Password input has type=password before entry",observed?(masked?"passed":"failed"):"blocked",observed?(masked?"Password input is masked":"Password input is not masked"):"Password control not inspected");
+        cases[cases.length-1].steps="Inspect configured password input type without entering secrets";
+      }
       let loginStage="Login readiness",loginFailure="", submitted=false,authenticationRejected=false;
       const actionLog=[];
       const record=(step,status)=>actionLog.push({step,status,at:new Date().toISOString()});
@@ -274,7 +298,7 @@ http.createServer(async(req,res)=>{
           if(clicked&&!runExpired){
             await capture(j.control+(ready?" — ready":" — diagnostic"),[id]);
             let returned=false;
-            try{assertOrigin();await (await unique(await buttonText(j.back))).click({timeout:WAIT.control});returned=await waitScreenReady(marker,profile.logout);}catch{}
+            try{assertOrigin();await (await unique(await buttonText(j.back))).click({timeout:WAIT.control});returned=await waitScreenReady(marker,profile.logout);if(returned&&await exactVisible(j.expected).first().isVisible())returned=false;}catch{}
             atDashboard=returned;
             add(id+"-BACK","Return from "+j.control,"Dashboard ready again",returned?"passed":"inconclusive",returned?"Dashboard readiness confirmed":"Return not verified; remaining navigation blocked");
             cases[cases.length-1].steps="Click approved return control; verify dashboard readiness";
@@ -298,7 +322,7 @@ http.createServer(async(req,res)=>{
       if(authenticated)await capture(loggedOut?"Login screen after logout":"Logout verification unsuccessful",["SESSION-001"]);
       add("ERR-001","Console diagnostics","No observed browser errors",errors.length?"inconclusive":loginReady?"passed":"blocked",errors.length+" console errors");
       add("API-001","HTTP diagnostics","No unexpected HTTP errors",network.length||blocked.length||transport.length?"inconclusive":loginReady?"passed":"blocked",network.length+" HTTP errors; "+blocked.length+" policy restrictions");
-      for(const [id,title] of [["FIELD-001","Mandatory field validation"],["FUNC-001","Banking business functions"]])add(id,title,"Approved executable scenario","not_tested","Not executed in login sanity mode");
+      for(const [id,title] of [["FIELD-001","Custom mandatory, format and boundary validation"],["FUNC-001","Banking business functions"]])add(id,title,"Approved executable scenario","not_tested","Not executed in login sanity mode");
       const stepDescriptions={"WEB-001":"Open configured application URL; inspect document response","LOGIN-001":"Wait for login heading and trial-click password field","LOGIN-005":automatic?"Locate mapped fields; type saved test account using keyboard events; move focus out of each field; click sign in; check dashboard or explicit authentication rejection":"Observe operator login and verify dashboard marker","SESSION-001":automatic?"Click configured logout control; verify login heading and password field return":"Observe operator logout; verify login screen returns","ERR-001":"Observe console error events throughout execution","API-001":"Observe HTTP responses, blocked requests and transport failures"};
       for(const item of cases){item.steps=item.steps||stepDescriptions[item.id]||(item.id.startsWith("DASH-")?"Check exact configured dashboard text is visible":"No executable scenario configured");item.evidenceIds=evidence.filter(e=>e.caseIds.includes(item.id)).map(e=>e.id);if(["blocked","not_tested"].includes(item.status))item.executed=false;else item.executed=true;}
       send(200,{version:10,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/navigation/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:discoveredFields,errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
