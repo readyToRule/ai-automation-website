@@ -29,7 +29,7 @@ if(process.argv.includes("--setup-account")){
       'try { $password=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr); if(!$user -or !$password){throw "User and password required"}; $json=@{origin=$origin;corporate=$corporate;user=$user;password=$password}|ConvertTo-Json -Compress; $bytes=[Text.Encoding]::UTF8.GetBytes($json); $cipher=[Security.Cryptography.ProtectedData]::Protect($bytes,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))|Out-Null; [IO.File]::WriteAllBytes($file,$cipher); Write-Host "Test account saved for this Windows user." } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }'
     ].join("\n");
     // Read-Host requires an interactive PowerShell process.
-    const result=spawnSync("powershell.exe",["-NoProfile","-EncodedCommand",Buffer.from(setup,"utf16le").toString("base64")],{env:{...process.env,QA_LOCAL_CREDENTIAL_FILE:credentialFile},stdio:"inherit",timeout:300000});
+    const result=spawnSync("powershell.exe",["-NoProfile","-EncodedCommand",Buffer.from(setup,"utf16le").toString("base64")],{env:{...process.env,QA_LOCAL_CREDENTIAL_FILE:credentialFile},stdio:"inherit",timeout:WAIT.readiness0});
     if(result.error||result.status!==0)throw Error("Credential setup failed");
     process.exit(0);
   }catch{console.error("Test account setup failed. Use an approved Windows workstation.");process.exit(1);}
@@ -45,6 +45,7 @@ function loadAccount(){
 
 const token=crypto.randomBytes(24).toString("hex");
 let busy=false;
+const WAIT={navigation:180000,readiness:180000,control:30000,authentication:240000,dashboard:60000,logout:180000,evidence:15000,run:900000};
 const savedAccount=loadAccount();
 const localOrigin=process.env.QA_AUTHORIZED_ORIGIN||savedAccount?.origin||"";
 const approvedDependencies=new Set((process.env.QA_DEPENDENCY_ORIGINS||"").split(",").map(s=>s.trim()).filter(Boolean));
@@ -67,7 +68,7 @@ http.createServer(async(req,res)=>{
   const send=(status,data)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(data));};
   if(req.method!=="POST"||req.url!=="/run"||req.headers["x-qa-pairing"]!==token){send(403,{error:"Invalid pairing code"});return;}
   if(busy){send(409,{error:"Agent already running"});return;}
-  busy=true;let browser;
+  busy=true;let browser,deadline,runExpired=false;
   try{
     let raw="";for await(const chunk of req){raw+=chunk;if(raw.length>8192)throw Error("Request too large");}
     const data=JSON.parse(raw),url=new URL(data.url);
@@ -78,9 +79,12 @@ http.createServer(async(req,res)=>{
     const marker=typeof data.successText==="string"?data.successText.trim():"";
     const loginText=typeof data.loginText==="string"?data.loginText.trim():"";
     if(authMode&&(!marker||marker.length>100||!loginText||loginText.length>100||marker.toLowerCase()===loginText.toLowerCase()))throw Error("Configure distinct login and dashboard markers");
-    browser=await chromium.launch({channel:process.env.QA_BROWSER_CHANNEL||"chrome",headless:process.env.QA_SHOW_BROWSER==="yes"?false:automatic||!authMode,timeout:15000});
+    browser=await chromium.launch({channel:process.env.QA_BROWSER_CHANNEL||"chrome",headless:process.env.QA_SHOW_BROWSER==="yes"?false:automatic||!authMode,timeout:60000});
+    deadline=setTimeout(()=>{runExpired=true;console.warn("QA execution reached its overall time limit.");void browser.close().catch(()=>{});},WAIT.run);
     const context=await browser.newContext({serviceWorkers:"block",acceptDownloads:false});
     const page=await context.newPage();
+    page.setDefaultTimeout(WAIT.control);
+    page.setDefaultNavigationTimeout(WAIT.navigation);
     // Local test credentials only; no storage state, trace or authenticated screenshot.
     if(authMode){
       const started=Date.now(),cases=[],errors=[],network=[],blocked=[],transport=[],evidence=[];
@@ -92,7 +96,7 @@ http.createServer(async(req,res)=>{
           if(!evidenceAllowed)throw Error("Evidence not authorized");
           if(new URL(page.url()).origin!==url.origin)throw Error("Unexpected origin");
           // Mask all input values and common sensitive widgets. Only use synthetic test accounts.
-          const image=await page.screenshot({type:"jpeg",quality:60,timeout:5000,animations:"disabled",mask:[page.locator("input,textarea,[contenteditable],iframe,[data-sensitive],[data-private]")],maskColor:"#111827"});
+          const image=await page.screenshot({type:"jpeg",quality:60,timeout:WAIT.evidence,animations:"disabled",mask:[page.locator("input,textarea,[contenteditable],iframe,[data-sensitive],[data-private]")],maskColor:"#111827"});
           if(image.length>1500000)throw Error("Evidence too large");
           item.image=image.toString("base64");item.sha256=crypto.createHash("sha256").update(image).digest("hex");item.status="captured";
         }catch{item.status="unavailable";item.reason=evidenceAllowed?"Screenshot failed or exceeded size limit":"Synthetic evidence permission not enabled";}
@@ -131,13 +135,13 @@ http.createServer(async(req,res)=>{
         return page.getByText(text,{exact:true}).filter({visible:true});
       };
       const assertOrigin=()=>{if(new URL(page.url()).origin!==url.origin)throw Error("Unexpected page origin");};
-      const unique=async locator=>{await locator.first().waitFor({state:"visible",timeout:10000});if(await locator.count()!==1)throw Error("Ambiguous control");return locator;};
-      try{const response=await page.goto(url.href,{waitUntil:"domcontentloaded",timeout:30000});available=Boolean(response?.ok());add("WEB-001","Application availability","Successful HTTP response",available?"passed":"failed","HTTP "+(response?.status()||"unknown"));}
-      catch{add("WEB-001","Application availability","Successful HTTP response","inconclusive","Navigation failed or timed out");}
-      if(available){
-        try{await page.getByText(loginText,{exact:true}).filter({visible:true}).first().waitFor({state:"visible",timeout:30000});
-          await page.locator('input[type=password]').filter({visible:true}).first().waitFor({state:"visible",timeout:10000});
-          await page.locator('input[type=password]').filter({visible:true}).first().click({trial:true,timeout:15000});loginReady=true;}catch{}
+      const unique=async locator=>{await locator.first().waitFor({state:"visible",timeout:WAIT.control});if(await locator.count()!==1)throw Error("Ambiguous control");return locator;};
+      try{const response=await page.goto(url.href,{waitUntil:"domcontentloaded",timeout:WAIT.navigation});available=Boolean(response?.ok());add("WEB-001","Application availability","Successful HTTP response",available?"passed":"failed","HTTP "+(response?.status()||"unknown"));}
+      catch(e){const code=String(e.message||"").match(/net::ERR_[A-Z_]+/)?.[0];add("WEB-001","Application availability","Successful HTTP response","inconclusive",runExpired?"Overall execution time limit reached":e.name==="TimeoutError"?"Navigation did not complete within "+WAIT.navigation/1000+" seconds":code||"Browser navigation failed");}
+      if(available&&!runExpired){
+        try{await page.getByText(loginText,{exact:true}).filter({visible:true}).first().waitFor({state:"visible",timeout:WAIT.readiness});
+          await page.locator('input[type=password]').filter({visible:true}).first().waitFor({state:"visible",timeout:WAIT.control});
+          await page.locator('input[type=password]').filter({visible:true}).first().click({trial:true,timeout:WAIT.control});loginReady=true;}catch{}
       }
       add("LOGIN-001","Login readiness","Login marker and actionable password field",loginReady?"passed":"blocked",loginReady?"Login screen ready":"Login screen not ready; check blocked requests");
       await capture("Login screen before credential entry",["WEB-001","LOGIN-001"]);
@@ -161,18 +165,18 @@ http.createServer(async(req,res)=>{
                 if((f.secret==="password")!==(type==="password"))throw Error("Unexpected field type");
                 assertOrigin();
                 loginStage="Fill "+f.secret+" field";
-                await field.fill(secrets[f.secret],{timeout:10000});
+                await field.fill(secrets[f.secret],{timeout:WAIT.control});
                 if(await field.inputValue()!==secrets[f.secret])throw Error("Field value not retained");
                 record(loginStage,"passed");
               }
               assertOrigin();
               loginStage="Click configured sign-in control";
-              await (await unique(await buttonText(profile.submit))).click({timeout:10000});
+              await (await unique(await buttonText(profile.submit))).click({timeout:WAIT.control});
               submitted=true;record(loginStage,"passed");
               loginStage="Wait for authenticated dashboard marker";
             }
-            await success.waitFor({state:"visible",timeout:automatic?45000:120000});
-            await page.locator('input[type=password]').filter({visible:true}).first().waitFor({state:"hidden",timeout:15000});
+            await success.waitFor({state:"visible",timeout:WAIT.authentication});
+            await page.locator('input[type=password]').filter({visible:true}).first().waitFor({state:"hidden",timeout:WAIT.control});
             authenticated=new URL(page.url()).origin===url.origin;
           }
         }catch(e){loginFailure=e.name==="TimeoutError"?"Timed out waiting for configured control or screen":"Control could not be safely operated";record(loginStage,"failed");}
@@ -183,17 +187,17 @@ http.createServer(async(req,res)=>{
         else if(loginReady)await capture("Login verification unsuccessful",["LOGIN-005"]);
         for(const [i,text] of profile.checks.entries()){
           let found=false;
-          if(authenticated){try{assertOrigin();await exactVisible(text).first().waitFor({state:"visible",timeout:3000});found=true;}catch{}}
+          if(authenticated&&!runExpired){try{assertOrigin();await exactVisible(text).first().waitFor({state:"visible",timeout:WAIT.dashboard});found=true;}catch{}}
           add("DASH-"+String(i+1).padStart(3,"0"),"Dashboard element: "+text,"Configured element visible",authenticated?(found?"passed":"inconclusive"):"blocked",found?"Expected element visible":authenticated?"Element not observed; verify role and locator":"Login not verified");
         }
       }
-      if(authenticated){
+      if(authenticated&&!runExpired){
         console.log(automatic?"Executing logout.":"Use the application logout action now.");
         try{
-          if(automatic){assertOrigin();await (await unique(await buttonText(profile.logout))).click({timeout:10000});}
-          await page.getByText(marker,{exact:true}).filter({visible:true}).first().waitFor({state:"hidden",timeout:automatic?30000:90000});
-          await page.getByText(loginText,{exact:true}).filter({visible:true}).first().waitFor({state:"visible",timeout:15000});
-          await page.locator('input[type=password]').filter({visible:true}).first().waitFor({state:"visible",timeout:15000});
+          if(automatic){assertOrigin();await (await unique(await buttonText(profile.logout))).click({timeout:WAIT.control});}
+          await page.getByText(marker,{exact:true}).filter({visible:true}).first().waitFor({state:"hidden",timeout:WAIT.logout});
+          await page.getByText(loginText,{exact:true}).filter({visible:true}).first().waitFor({state:"visible",timeout:WAIT.control});
+          await page.locator('input[type=password]').filter({visible:true}).first().waitFor({state:"visible",timeout:WAIT.control});
           loggedOut=new URL(page.url()).origin===url.origin;}catch{}
       }
       add("SESSION-001",automatic?"Automated logout":"Assisted logout","Return to login screen after dashboard disappears",loggedOut?"passed":authenticated?"inconclusive":"blocked",loggedOut?"Login screen returned; server session revocation not tested":"Logout not verified");
@@ -203,7 +207,7 @@ http.createServer(async(req,res)=>{
       for(const [id,title] of [["FIELD-001","Mandatory field validation"],["NAV-001","Authenticated navigation"],["FUNC-001","Banking business functions"]])add(id,title,"Approved executable scenario","not_tested","Not executed in login sanity mode");
       const stepDescriptions={"WEB-001":"Open configured application URL; inspect document response","LOGIN-001":"Wait for login heading and trial-click password field","LOGIN-005":automatic?"Locate mapped fields; fill saved test account; click sign in; verify dashboard marker and hidden password field":"Observe operator login and verify dashboard marker","SESSION-001":automatic?"Click configured logout control; verify login heading and password field return":"Observe operator logout; verify login screen returns","ERR-001":"Observe console error events throughout execution","API-001":"Observe HTTP responses, blocked requests and transport failures"};
       for(const item of cases){item.steps=stepDescriptions[item.id]||(item.id.startsWith("DASH-")?"Check exact configured dashboard text is visible":"No executable scenario configured");item.evidenceIds=evidence.filter(e=>e.caseIds.includes(item.id)).map(e=>e.id);if(["blocked","not_tested"].includes(item.status))item.executed=false;else item.executed=true;}
-      send(200,{version:6,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:[],errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
+      send(200,{version:7,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:[],errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
       return;
     }
     const errors=[],network=[],blocked=[],transport=[];
@@ -216,12 +220,12 @@ http.createServer(async(req,res)=>{
     await context.route("**/*",r=>{const q=r.request();if(new URL(q.url()).origin===url.origin&&["GET","HEAD"].includes(q.method()))return r.continue();if(blocked.length<50)blocked.push({path:safePath(q.url()),method:q.method(),reason:"Read-only same-origin policy"});return r.abort();});
     const started=Date.now(),cases=[];
     let response;
-    try{response=await page.goto(url.href,{waitUntil:"domcontentloaded",timeout:30000});cases.push({id:"WEB-001",title:"Page availability",status:response&&response.ok()?"passed":"failed",actual:"HTTP "+(response?.status()||"unknown")});}
+    try{response=await page.goto(url.href,{waitUntil:"domcontentloaded",timeout:WAIT.navigation});cases.push({id:"WEB-001",title:"Page availability",status:response&&response.ok()?"passed":"failed",actual:"HTTP "+(response?.status()||"unknown")});}
     catch(e){cases.push({id:"WEB-001",title:"Page availability",status:"failed",actual:"Navigation failed or timed out"});}
     const selector='input:not([type=hidden]),select,textarea,button,a[href],[role=button]';
     let ready=false;
     if(response?.ok()){
-      try{await page.locator(selector).filter({visible:true}).first().waitFor({state:"visible",timeout:25000});ready=true;await page.waitForTimeout(1500);}catch{}
+      try{await page.locator(selector).filter({visible:true}).first().waitFor({state:"visible",timeout:WAIT.readiness});ready=true;await page.waitForTimeout(1500);}catch{}
     }
     const title=await page.title().catch(()=>"");
     cases.push({id:"WEB-002",title:"Document title",expected:"Non-empty document title",status:title.trim()?"passed":"failed",actual:title.slice(0,200)});
@@ -231,8 +235,8 @@ http.createServer(async(req,res)=>{
     cases.push({id:"ERR-001",title:"Browser console diagnostics",expected:"No observed console errors",status:errors.length?"inconclusive":ready?"passed":"blocked",actual:errors.length+" errors observed; investigate alongside policy restrictions"});
     cases.push({id:"API-001",title:"HTTP response diagnostics",expected:"No observed HTTP 4xx/5xx responses",status:network.length?"inconclusive":ready&&!blocked.length&&!transport.length?"passed":"blocked",actual:network.length+" HTTP errors; "+blocked.length+" policy-blocked requests (capped at 50)"});
     for(const [id,title] of [["FUNC-001","Business functionality"],["FIELD-001","Field validation"],["NAV-001","Navigation and broken links"]])cases.push({id,title,expected:"Approved scenario with explicit expected outcome",status:"not_tested",actual:"No approved executable scenario configured"});
-    const screenshot=await page.screenshot({type:"jpeg",quality:55,timeout:5000}).then(b=>b.length<2000000?b.toString("base64"):null).catch(()=>null);
+    const screenshot=await page.screenshot({type:"jpeg",quality:55,timeout:WAIT.evidence}).then(b=>b.length<2000000?b.toString("base64"):null).catch(()=>null);
     send(200,{version:2,verdict:"Limited smoke assessment — not a release sign-off",cases,fields,errors,network,blocked,transport,screenshot,duration:Math.round((Date.now()-started)/1000)});
   }catch(e){send(422,{error:"Private execution failed. Check Chrome, the locally approved origin, and login marker configuration."});}
-  finally{if(browser)await browser.close().catch(()=>{});busy=false;}
+  finally{clearTimeout(deadline);if(browser)await browser.close().catch(()=>{});busy=false;}
 }).listen(8765,"127.0.0.1");
