@@ -81,7 +81,7 @@ http.createServer(async(req,res)=>{
     if(authMode&&(!marker||marker.length>100||!loginText||loginText.length>100||marker.toLowerCase()===loginText.toLowerCase()))throw Error("Configure distinct login and dashboard markers");
     browser=await chromium.launch({channel:process.env.QA_BROWSER_CHANNEL||"chrome",headless:process.env.QA_SHOW_BROWSER==="yes"?false:automatic||!authMode,timeout:60000});
     deadline=setTimeout(()=>{runExpired=true;console.warn("QA execution reached its overall time limit.");void browser.close().catch(()=>{});},WAIT.run);
-    const context=await browser.newContext({serviceWorkers:"block",acceptDownloads:false});
+    const context=await browser.newContext({serviceWorkers:"block",acceptDownloads:false,viewport:{width:1600,height:1000},deviceScaleFactor:1});
     const page=await context.newPage();
     page.setDefaultTimeout(WAIT.control);
     page.setDefaultNavigationTimeout(WAIT.navigation);
@@ -96,7 +96,7 @@ http.createServer(async(req,res)=>{
           if(!evidenceAllowed)throw Error("Evidence not authorized");
           if(new URL(page.url()).origin!==url.origin)throw Error("Unexpected origin");
           // Mask all input values and common sensitive widgets. Only use synthetic test accounts.
-          const image=await page.screenshot({type:"jpeg",quality:60,timeout:WAIT.evidence,animations:"disabled",mask:[page.locator("input,textarea,[contenteditable],iframe,[data-sensitive],[data-private]")],maskColor:"#111827"});
+          const image=await page.screenshot({type:"jpeg",quality:80,fullPage:true,timeout:WAIT.evidence,animations:"disabled",mask:[page.locator("input,textarea,[contenteditable],iframe,[data-sensitive],[data-private]")],maskColor:"#111827"});
           if(image.length>1500000)throw Error("Evidence too large");
           item.image=image.toString("base64");item.sha256=crypto.createHash("sha256").update(image).digest("hex");item.status="captured";
         }catch{item.status="unavailable";item.reason=evidenceAllowed?"Screenshot failed or exceeded size limit":"Synthetic evidence permission not enabled";}
@@ -119,7 +119,7 @@ http.createServer(async(req,res)=>{
       page.on("console",m=>{if(m.type()==="error"&&errors.length<50)errors.push({kind:"console",message:"Browser console error (content omitted for privacy)"});});
       page.on("response",r=>{if(r.status()>=400&&network.length<50)network.push({status:r.status(),path:requestLabel(r)});});
       page.on("requestfailed",q=>{if(transport.length<50)transport.push({path:requestLabel(q),reason:q.failure()?.errorText||"Request failed"});});
-      let available=false,loginReady=false,authenticated=false,loggedOut=false;
+      let available=false,loginReady=false,authenticated=false,loggedOut=false,dashboardReady=false;
       const profile=automatic?data.profile:null;
       const validText=v=>typeof v==="string"&&v.trim().length>0&&v.length<=120;
       if(automatic&&(!profile||!Array.isArray(profile.fields)||profile.fields.length<1||profile.fields.length>4||profile.fields.some(f=>!f||!validText(f.placeholder)||!["corporate","user","password"].includes(f.secret))||new Set(profile.fields.map(f=>f.placeholder)).size!==profile.fields.length||profile.fields.filter(f=>f.secret==="password").length!==1||!validText(profile.submit)||!validText(profile.logout)||!Array.isArray(profile.checks)||profile.checks.length>20||profile.checks.some(v=>!validText(v))))throw Error("Invalid automated login profile");
@@ -136,6 +136,34 @@ http.createServer(async(req,res)=>{
       };
       const assertOrigin=()=>{if(new URL(page.url()).origin!==url.origin)throw Error("Unexpected page origin");};
       const unique=async locator=>{await locator.first().waitFor({state:"visible",timeout:WAIT.control});if(await locator.count()!==1)throw Error("Ambiguous control");return locator;};
+      // A visible heading may be behind a loading overlay. Check actual pointer
+      // hit-testing and require two seconds of continuous readiness.
+      async function waitScreenReady(heading,actionText){
+        const end=Date.now()+WAIT.readiness;
+        let stableSince=0;
+        while(Date.now()<end&&!runExpired&&!page.isClosed()){
+          let ready=false;
+          try{
+            assertOrigin();
+            const headingLocator=exactVisible(heading).first();
+            const action=await buttonText(actionText);
+            if(await headingLocator.isVisible()&&await action.count()===1){
+              const unobstructed=await headingLocator.evaluate(el=>{
+                const r=el.getBoundingClientRect();
+                if(!r.width||!r.height)return false;
+                const x=r.left+r.width/2,y=r.top+r.height/2;
+                const top=document.elementFromPoint(x,y);
+                return !!top&&(top===el||el.contains(top));
+              },undefined,{timeout:2000});
+              if(unobstructed){await action.click({trial:true,timeout:2000});ready=true;}
+            }
+          }catch{}
+          if(ready){if(!stableSince)stableSince=Date.now();if(Date.now()-stableSince>=2000)return true;}
+          else stableSince=0;
+          await new Promise(resolve=>setTimeout(resolve,500));
+        }
+        return false;
+      }
       try{const response=await page.goto(url.href,{waitUntil:"domcontentloaded",timeout:WAIT.navigation});available=Boolean(response?.ok());add("WEB-001","Application availability","Successful HTTP response",available?"passed":"failed","HTTP "+(response?.status()||"unknown"));}
       catch(e){const code=String(e.message||"").match(/net::ERR_[A-Z_]+/)?.[0];add("WEB-001","Application availability","Successful HTTP response","inconclusive",runExpired?"Overall execution time limit reached":e.name==="TimeoutError"?"Navigation did not complete within "+WAIT.navigation/1000+" seconds":code||"Browser navigation failed");}
       if(available&&!runExpired){
@@ -144,7 +172,7 @@ http.createServer(async(req,res)=>{
           await page.locator('input[type=password]').filter({visible:true}).first().click({trial:true,timeout:WAIT.control});loginReady=true;}catch{}
       }
       add("LOGIN-001","Login readiness","Login marker and actionable password field",loginReady?"passed":"blocked",loginReady?"Login screen ready":"Login screen not ready; check blocked requests");
-      await capture("Login screen before credential entry",["WEB-001","LOGIN-001"]);
+      await capture(loginReady?"Login screen before credential entry":"Login readiness unsuccessful — diagnostic",["WEB-001","LOGIN-001"]);
       let loginStage="Login readiness",loginFailure="", submitted=false,authenticationRejected=false;
       const actionLog=[];
       const record=(step,status)=>actionLog.push({step,status,at:new Date().toISOString()});
@@ -195,12 +223,20 @@ http.createServer(async(req,res)=>{
       }
       add("LOGIN-005",automatic?"Automated valid login":"Assisted valid login","Configured post-login marker visible and password field hidden",authenticated?"passed":authenticationRejected?"failed":loginReady?"inconclusive":"blocked",authenticated?"Expected post-login marker observed":"Login not verified at stage: "+loginStage+"; "+(loginFailure||"Expected screen not reached")+"; sign-in click completed: "+(submitted?"yes":"no"));
       if(automatic){
-        if(authenticated)await capture("Authenticated dashboard",["LOGIN-005",...profile.checks.map((_,i)=>"DASH-"+String(i+1).padStart(3,"0"))]);
-        else if(loginReady)await capture("Login verification unsuccessful",["LOGIN-005"]);
+        if(authenticated){
+          console.log("Authenticated. Waiting for dashboard overlay to clear and logout control to become actionable.");
+          dashboardReady=await waitScreenReady(marker,profile.logout);
+        }
+        add("DASH-READY","Dashboard readiness","Dashboard heading unobstructed and logout control actionable for two seconds",dashboardReady?"passed":authenticated?"inconclusive":"blocked",dashboardReady?"Dashboard readiness confirmed":authenticated?"Dashboard did not become actionable within readiness limit":"Login not verified");
+        if(!authenticated&&loginReady)await capture("Login verification unsuccessful",["LOGIN-005"]);
         for(const [i,text] of profile.checks.entries()){
           let found=false;
-          if(authenticated&&!runExpired){try{assertOrigin();await exactVisible(text).first().waitFor({state:"visible",timeout:WAIT.dashboard});found=true;}catch{}}
-          add("DASH-"+String(i+1).padStart(3,"0"),"Dashboard element: "+text,"Configured element visible",authenticated?(found?"passed":"inconclusive"):"blocked",found?"Expected element visible":authenticated?"Element not observed; verify role and locator":"Login not verified");
+          if(dashboardReady&&!runExpired){try{assertOrigin();await exactVisible(text).first().waitFor({state:"visible",timeout:WAIT.dashboard});found=true;}catch{}}
+          add("DASH-"+String(i+1).padStart(3,"0"),"Dashboard element: "+text,"Configured element visible",dashboardReady?(found?"passed":"inconclusive"):"blocked",found?"Expected element visible":dashboardReady?"Element not observed; verify role and locator":"Dashboard readiness not verified");
+        }
+        if(authenticated&&!runExpired){
+          const readyForCapture=dashboardReady&&await waitScreenReady(marker,profile.logout);
+          await capture(readyForCapture?"Authenticated dashboard — after readiness and assertions":"Dashboard not fully ready — diagnostic only",["LOGIN-005","DASH-READY",...profile.checks.map((_,i)=>"DASH-"+String(i+1).padStart(3,"0"))]);
         }
       }
       if(authenticated&&!runExpired){
@@ -210,6 +246,7 @@ http.createServer(async(req,res)=>{
           await page.getByText(marker,{exact:true}).filter({visible:true}).first().waitFor({state:"hidden",timeout:WAIT.logout});
           await page.getByText(loginText,{exact:true}).filter({visible:true}).first().waitFor({state:"visible",timeout:WAIT.control});
           await page.locator('input[type=password]').filter({visible:true}).first().waitFor({state:"visible",timeout:WAIT.control});
+          await page.locator('input[type=password]').filter({visible:true}).first().click({trial:true,timeout:WAIT.readiness});
           loggedOut=new URL(page.url()).origin===url.origin;}catch{}
       }
       add("SESSION-001",automatic?"Automated logout":"Assisted logout","Return to login screen after dashboard disappears",loggedOut?"passed":authenticated?"inconclusive":"blocked",loggedOut?"Login screen returned; server session revocation not tested":"Logout not verified");
@@ -219,7 +256,7 @@ http.createServer(async(req,res)=>{
       for(const [id,title] of [["FIELD-001","Mandatory field validation"],["NAV-001","Authenticated navigation"],["FUNC-001","Banking business functions"]])add(id,title,"Approved executable scenario","not_tested","Not executed in login sanity mode");
       const stepDescriptions={"WEB-001":"Open configured application URL; inspect document response","LOGIN-001":"Wait for login heading and trial-click password field","LOGIN-005":automatic?"Locate mapped fields; type saved test account using keyboard events; move focus out of each field; click sign in; check dashboard or explicit authentication rejection":"Observe operator login and verify dashboard marker","SESSION-001":automatic?"Click configured logout control; verify login heading and password field return":"Observe operator logout; verify login screen returns","ERR-001":"Observe console error events throughout execution","API-001":"Observe HTTP responses, blocked requests and transport failures"};
       for(const item of cases){item.steps=stepDescriptions[item.id]||(item.id.startsWith("DASH-")?"Check exact configured dashboard text is visible":"No executable scenario configured");item.evidenceIds=evidence.filter(e=>e.caseIds.includes(item.id)).map(e=>e.id);if(["blocked","not_tested"].includes(item.status))item.executed=false;else item.executed=true;}
-      send(200,{version:8,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:[],errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
+      send(200,{version:9,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:[],errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
       return;
     }
     const errors=[],network=[],blocked=[],transport=[];
