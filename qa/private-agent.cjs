@@ -126,10 +126,15 @@ http.createServer(async(req,res)=>{
       const validText=v=>typeof v==="string"&&v.trim().length>0&&v.length<=120;
       if(automatic&&(!profile||!Array.isArray(profile.fields)||profile.fields.length<1||profile.fields.length>4||profile.fields.some(f=>!f||!validText(f.placeholder)||!["corporate","user","password"].includes(f.secret))||new Set(profile.fields.map(f=>f.placeholder)).size!==profile.fields.length||profile.fields.filter(f=>f.secret==="password").length!==1||!validText(profile.submit)||!validText(profile.logout)||!Array.isArray(profile.checks)||profile.checks.length>20||profile.checks.some(v=>!validText(v))))throw Error("Invalid automated login profile");
       const journeys=automatic?(profile.journeys||[]):[];
-      if(!Array.isArray(journeys)||journeys.length>8||journeys.some(j=>!j||!validText(j.control)||!validText(j.expected)||!validText(j.back)||j.expected===marker||j.control===profile.logout||j.back===profile.logout))throw Error("Invalid navigation configuration");
+      if(!Array.isArray(journeys)||journeys.length>8||journeys.some(j=>!j||!validText(j.control)||(j.expected!==""&&!validText(j.expected))||!validText(j.back)||j.expected===marker||j.control===profile.logout||j.back===profile.logout))throw Error("Invalid navigation configuration");
       // Explicit read-only navigation controls, never arbitrary action scripts.
-      const locallyAllowed=new Set((process.env.QA_NAVIGATION_LABELS||"Transaction Accounts,Savings Accounts,Loan/Lines/Cards,Settings,Mail Box,Dashboard,Filter,Cancel").split(",").map(s=>s.trim()).filter(Boolean));
+      const locallyAllowed=new Set((process.env.QA_NAVIGATION_LABELS||"Transaction Accounts,Savings Accounts,Loan/Lines/Cards,Settings,Mail Box,Dashboard,Filter,Cancel,Transact,Save").split(",").map(s=>s.trim()).filter(Boolean));
       const discoveredFields=[];
+      const visitedScreens=[];
+      const pendingRequests=new Set();let lastActivity=Date.now();
+      page.on("request",q=>{if(["xhr","fetch","document"].includes(q.resourceType())){pendingRequests.add(q);lastActivity=Date.now();}});
+      const settled=q=>{if(pendingRequests.delete(q))lastActivity=Date.now();};
+      page.on("requestfinished",settled);page.on("requestfailed",settled);
       const secrets=savedAccount?.origin===url.origin?savedAccount:{corporate:process.env.QA_TEST_CORPORATE_ID,user:process.env.QA_TEST_USER_ID,password:process.env.QA_TEST_PASSWORD};
       if(automatic&&profile.fields.some(f=>!secrets[f.secret])){send(422,{error:"Local test credentials are missing. Configure the approved test account on the agent."});return;}
       const exactVisible=text=>page.getByText(text,{exact:true}).filter({visible:true});
@@ -162,7 +167,7 @@ http.createServer(async(req,res)=>{
                 const top=document.elementFromPoint(x,y);
                 return !!top&&(top===el||el.contains(top));
               },undefined,{timeout:2000});
-              if(unobstructed){await action.click({trial:true,timeout:2000});ready=true;}
+              if(unobstructed){await action.click({trial:true,timeout:2000});ready=pendingRequests.size===0&&Date.now()-lastActivity>=1000;}
             }
           }catch{}
           if(ready){if(!stableSince)stableSince=Date.now();if(Date.now()-stableSince>=2000)return true;}
@@ -270,6 +275,35 @@ http.createServer(async(req,res)=>{
           await capture(readyForCapture?"Authenticated dashboard — after readiness and assertions":"Dashboard not fully ready — diagnostic only",["LOGIN-005","DASH-READY",...profile.checks.map((_,i)=>"DASH-"+String(i+1).padStart(3,"0"))]);
         }
       }
+      // Read-only discovery: only explicitly named, locally approved controls.
+      // An unknown destination is evidence of a visit, not a functional pass.
+      async function screenSignature(){
+        return page.evaluate(()=>{
+          const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility==="visible"&&s.display!=="none";};
+          const headings=[...document.querySelectorAll("h1,h2,h3,[role=heading]")].filter(visible).map(e=>e.textContent.trim()).slice(0,40);
+          const controls=[...document.querySelectorAll("button,a,[role=button],input:not([type=hidden]),select,textarea")].filter(visible).map(e=>[e.tagName,e.getAttribute("aria-label")||e.getAttribute("placeholder")||e.textContent.trim().slice(0,80)]).slice(0,100);
+          return JSON.stringify({headings,controls,path:location.pathname,hash:location.hash});
+        });
+      }
+      async function observeDestination(before,j){
+        const end=Date.now()+WAIT.readiness;let stableSince=0,last="";
+        while(Date.now()<end&&!runExpired&&!page.isClosed()){
+          try{
+            assertOrigin();
+            const current=await screenSignature();
+            const changed=current!==before;
+            const expectedOk=!j.expected||await exactVisible(j.expected).first().isVisible();
+            const back=await buttonText(j.back);
+            if(changed&&expectedOk&&await back.count()===1&&pendingRequests.size===0&&Date.now()-lastActivity>=1000){
+              await back.click({trial:true,timeout:2000});
+              if(current!==last){last=current;stableSince=Date.now();}
+              else if(Date.now()-stableSince>=2000)return true;
+            }else{stableSince=0;last="";}
+          }catch{stableSince=0;last="";}
+          await new Promise(resolve=>setTimeout(resolve,500));
+        }
+        return false;
+      }
       if(automatic&&journeys.length){
         let atDashboard=dashboardReady;
         for(const [i,j] of journeys.entries()){
@@ -279,28 +313,29 @@ http.createServer(async(req,res)=>{
             try{
               assertOrigin();
               if(!locallyAllowed.has(j.control)||!locallyAllowed.has(j.back))throw Error("Navigation control not locally approved");
-              const destination=exactVisible(j.expected).first();
-              const alreadyVisible=await destination.isVisible();
+              if(j.expected&&await exactVisible(j.expected).first().isVisible())throw Error("Destination marker already visible on dashboard");
               const control=await unique(await buttonText(j.control));
               await control.click({trial:true,timeout:WAIT.control});
-              // The destination assertion must be distinguishable from the initial page.
-              if(alreadyVisible)throw Error("Destination marker already visible on dashboard; configure a unique heading");
-              await control.click({timeout:WAIT.control});clicked=true;atDashboard=false;
-              ready=await waitScreenReady(j.expected,j.back);
-              status=ready?"passed":"inconclusive";
-              actual=ready?"Destination heading and return control ready":"Destination readiness not established";
+              const before=await screenSignature();
+              console.log("Visiting approved module: "+j.control);
+              atDashboard=false;
+              await control.click({timeout:WAIT.control});clicked=true;
+              ready=await observeDestination(before,j);
+              status=ready&&j.expected?"passed":"inconclusive";
+              actual=ready?(j.expected?"Configured destination verified":"Changed screen observed; destination requirement not configured"):"Destination change/readiness not established";
               if(ready){
                 const fields=await page.locator("input:not([type=hidden]),select,textarea").evaluateAll(nodes=>nodes.filter(n=>n.getClientRects().length&&getComputedStyle(n).visibility==="visible").slice(0,40).map(n=>({tag:n.tagName,type:n.getAttribute("type"),label:(n.getAttribute("aria-label")||n.labels?.[0]?.textContent||n.getAttribute("placeholder")||"").trim().slice(0,100),required:n.hasAttribute("required")||n.getAttribute("aria-required")==="true",maxLength:n.getAttribute("maxlength")}))).catch(()=>[]);
                 discoveredFields.push(...fields.map(f=>({...f,screen:j.control})));
               }
-            }catch(e){status="inconclusive";actual=clicked?"Navigation clicked but destination could not be verified":"Navigation could not start: "+(e.message==="Navigation control not locally approved"||e.message.startsWith("Destination marker already")?e.message:"Control unavailable or ambiguous");}
+            }catch(e){status="inconclusive";actual=clicked?"Navigation clicked but destination not verified":"Navigation unavailable: "+(["Navigation control not locally approved","Destination marker already visible on dashboard"].includes(e.message)?e.message:"Control missing, ambiguous or not actionable");}
           }
-          add(id,"Navigate to "+j.control,"Unique destination marker "+j.expected+"; actionable return control",status,actual);
-          cases[cases.length-1].steps="Locate approved navigation control; click once; wait for distinct destination and return control";
+          add(id,"Navigate to "+j.control,j.expected?"Destination: "+j.expected:"Observe distinct screen after approved navigation",status,actual);
+          cases[cases.length-1].steps="Locate approved control; click once; observe destination change and stable return control";
           if(clicked&&!runExpired){
-            await capture(j.control+(ready?" — ready":" — diagnostic"),[id]);
+            const evidenceId=await capture(j.control+(ready?" — observed screen":" — diagnostic"),[id]);
+            visitedScreens.push({module:j.control,ready,verified:ready&&Boolean(j.expected),evidenceId});
             let returned=false;
-            try{assertOrigin();await (await unique(await buttonText(j.back))).click({timeout:WAIT.control});returned=await waitScreenReady(marker,profile.logout);if(returned&&await exactVisible(j.expected).first().isVisible())returned=false;}catch{}
+            try{assertOrigin();await (await unique(await buttonText(j.back))).click({timeout:WAIT.control});returned=await waitScreenReady(marker,profile.logout);if(returned&&j.expected&&await exactVisible(j.expected).first().isVisible())returned=false;}catch{}
             atDashboard=returned;
             add(id+"-BACK","Return from "+j.control,"Dashboard ready again",returned?"passed":"inconclusive",returned?"Dashboard readiness confirmed":"Return not verified; remaining navigation blocked");
             cases[cases.length-1].steps="Click approved return control; verify dashboard readiness";
@@ -309,7 +344,7 @@ http.createServer(async(req,res)=>{
             add(id+"-BACK","Return from "+j.control,"Dashboard ready again","blocked","Destination was not visited");
           }
         }
-      }
+      }else if(automatic)add("NAV-001","Module navigation","Configured approved journeys","not_tested","No navigation journeys configured");
       if(authenticated&&!runExpired){
         console.log(automatic?"Executing logout.":"Use the application logout action now.");
         try{
@@ -327,7 +362,7 @@ http.createServer(async(req,res)=>{
       for(const [id,title] of [["FIELD-001","Custom mandatory, format and boundary validation"],["FUNC-001","Banking business functions"]])add(id,title,"Approved executable scenario","not_tested","Not executed in login sanity mode");
       const stepDescriptions={"WEB-001":"Open configured application URL; inspect document response","LOGIN-001":"Wait for login heading and trial-click password field","LOGIN-005":automatic?"Locate mapped fields; type saved test account using keyboard events; move focus out of each field; click sign in; check dashboard or explicit authentication rejection":"Observe operator login and verify dashboard marker","SESSION-001":automatic?"Click configured logout control; verify login heading and password field return":"Observe operator logout; verify login screen returns","ERR-001":"Observe console error events throughout execution","API-001":"Observe HTTP responses, blocked requests and transport failures"};
       for(const item of cases){item.steps=item.steps||stepDescriptions[item.id]||(item.id.startsWith("DASH-")?"Check exact configured dashboard text is visible":"No executable scenario configured");item.evidenceIds=evidence.filter(e=>e.caseIds.includes(item.id)).map(e=>e.id);if(["blocked","not_tested"].includes(item.status))item.executed=false;else item.executed=true;}
-      send(200,{version:11,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/navigation/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:discoveredFields,errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
+      send(200,{version:12,visitedScreens,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/navigation/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:discoveredFields,errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
       return;
     }
     const errors=[],network=[],blocked=[],transport=[];
