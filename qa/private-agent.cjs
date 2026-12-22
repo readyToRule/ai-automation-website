@@ -76,7 +76,7 @@ http.createServer(async(req,res)=>{
     const marker=typeof data.successText==="string"?data.successText.trim():"";
     const loginText=typeof data.loginText==="string"?data.loginText.trim():"";
     if(authMode&&(!marker||marker.length>100||!loginText||loginText.length>100||marker.toLowerCase()===loginText.toLowerCase()))throw Error("Configure distinct login and dashboard markers");
-    browser=await chromium.launch({channel:process.env.QA_BROWSER_CHANNEL||"chrome",headless:automatic||!authMode,timeout:15000});
+    browser=await chromium.launch({channel:process.env.QA_BROWSER_CHANNEL||"chrome",headless:process.env.QA_SHOW_BROWSER==="yes"?false:automatic||!authMode,timeout:15000});
     const context=await browser.newContext({serviceWorkers:"block",acceptDownloads:false});
     const page=await context.newPage();
     // Local test credentials only; no storage state, trace or authenticated screenshot.
@@ -120,7 +120,14 @@ http.createServer(async(req,res)=>{
       const secrets=savedAccount?.origin===url.origin?savedAccount:{corporate:process.env.QA_TEST_CORPORATE_ID,user:process.env.QA_TEST_USER_ID,password:process.env.QA_TEST_PASSWORD};
       if(automatic&&profile.fields.some(f=>!secrets[f.secret])){send(422,{error:"Local test credentials are missing. Configure the approved test account on the agent."});return;}
       const exactVisible=text=>page.getByText(text,{exact:true}).filter({visible:true});
-      const buttonText=text=>page.getByRole("button",{name:text,exact:true}).or(page.getByText(text,{exact:true})).filter({visible:true});
+      const buttonText=async text=>{
+        const role=page.getByRole("button",{name:text,exact:true}).filter({visible:true});
+        if(await role.count()===1)return role;
+        if(await role.count()>1)throw Error("Multiple matching buttons");
+        const link=page.getByRole("link",{name:text,exact:true}).filter({visible:true});
+        if(await link.count()===1)return link;
+        return page.getByText(text,{exact:true}).filter({visible:true});
+      };
       const assertOrigin=()=>{if(new URL(page.url()).origin!==url.origin)throw Error("Unexpected page origin");};
       const unique=async locator=>{await locator.first().waitFor({state:"visible",timeout:10000});if(await locator.count()!==1)throw Error("Ambiguous control");return locator;};
       try{const response=await page.goto(url.href,{waitUntil:"domcontentloaded",timeout:30000});available=Boolean(response?.ok());add("WEB-001","Application availability","Successful HTTP response",available?"passed":"failed","HTTP "+(response?.status()||"unknown"));}
@@ -132,7 +139,9 @@ http.createServer(async(req,res)=>{
       }
       add("LOGIN-001","Login readiness","Login marker and actionable password field",loginReady?"passed":"blocked",loginReady?"Login screen ready":"Login screen not ready; check blocked requests");
       await capture("Login screen before credential entry",["WEB-001","LOGIN-001"]);
-      let loginStage="Login readiness";
+      let loginStage="Login readiness",loginFailure="", submitted=false;
+      const actionLog=[];
+      const record=(step,status)=>actionLog.push({step,status,at:new Date().toISOString()});
       if(loginReady){
         console.log(automatic?"Executing saved test login.":"Complete one authorized test login in Chrome.");
         try{
@@ -142,24 +151,31 @@ http.createServer(async(req,res)=>{
               loginStage="Locate and fill configured login fields";
               assertOrigin();
               for(const f of profile.fields){
-                const field=await unique(page.getByPlaceholder(f.placeholder,{exact:true}).filter({visible:true}));
+                loginStage="Locate "+f.secret+" field";
+                const byPlaceholder=page.getByPlaceholder(f.placeholder,{exact:true}).filter({visible:true});
+                const field=await unique(byPlaceholder);
+                record(loginStage,"passed");
                 const type=await field.getAttribute("type");
                 if((f.secret==="password")!==(type==="password"))throw Error("Unexpected field type");
                 assertOrigin();
+                loginStage="Fill "+f.secret+" field";
                 await field.fill(secrets[f.secret],{timeout:10000});
+                if(await field.inputValue()!==secrets[f.secret])throw Error("Field value not retained");
+                record(loginStage,"passed");
               }
               assertOrigin();
               loginStage="Click configured sign-in control";
-              await (await unique(buttonText(profile.submit))).click({timeout:10000});
+              await (await unique(await buttonText(profile.submit))).click({timeout:10000});
+              submitted=true;record(loginStage,"passed");
               loginStage="Wait for authenticated dashboard marker";
             }
             await success.waitFor({state:"visible",timeout:automatic?45000:120000});
             await page.locator('input[type=password]').filter({visible:true}).first().waitFor({state:"hidden",timeout:15000});
             authenticated=new URL(page.url()).origin===url.origin;
           }
-        }catch{}
+        }catch(e){loginFailure=e.name==="TimeoutError"?"Timed out waiting for configured control or screen":"Control could not be safely operated";record(loginStage,"failed");}
       }
-      add("LOGIN-005",automatic?"Automated valid login":"Assisted valid login","Configured post-login marker visible and password field hidden",authenticated?"passed":loginReady?"inconclusive":"blocked",authenticated?"Expected post-login marker observed":"Login not verified at stage: "+loginStage+"; check locator, credentials or MFA");
+      add("LOGIN-005",automatic?"Automated valid login":"Assisted valid login","Configured post-login marker visible and password field hidden",authenticated?"passed":loginReady?"inconclusive":"blocked",authenticated?"Expected post-login marker observed":"Login not verified at stage: "+loginStage+"; "+(loginFailure||"Expected screen not reached")+"; sign-in click completed: "+(submitted?"yes":"no"));
       if(automatic){
         if(authenticated)await capture("Authenticated dashboard",["LOGIN-005",...profile.checks.map((_,i)=>"DASH-"+String(i+1).padStart(3,"0"))]);
         else if(loginReady)await capture("Login verification unsuccessful",["LOGIN-005"]);
@@ -172,7 +188,7 @@ http.createServer(async(req,res)=>{
       if(authenticated){
         console.log(automatic?"Executing logout.":"Use the application logout action now.");
         try{
-          if(automatic){assertOrigin();await (await unique(buttonText(profile.logout))).click({timeout:10000});}
+          if(automatic){assertOrigin();await (await unique(await buttonText(profile.logout))).click({timeout:10000});}
           await page.getByText(marker,{exact:true}).filter({visible:true}).first().waitFor({state:"hidden",timeout:automatic?30000:90000});
           await page.getByText(loginText,{exact:true}).filter({visible:true}).first().waitFor({state:"visible",timeout:15000});
           await page.locator('input[type=password]').filter({visible:true}).first().waitFor({state:"visible",timeout:15000});
@@ -185,7 +201,7 @@ http.createServer(async(req,res)=>{
       for(const [id,title] of [["FIELD-001","Mandatory field validation"],["NAV-001","Authenticated navigation"],["FUNC-001","Banking business functions"]])add(id,title,"Approved executable scenario","not_tested","Not executed in assisted login mode");
       const stepDescriptions={"WEB-001":"Open configured application URL; inspect document response","LOGIN-001":"Wait for login heading and trial-click password field","LOGIN-005":automatic?"Locate mapped fields; fill saved test account; click sign in; verify dashboard marker and hidden password field":"Observe operator login and verify dashboard marker","SESSION-001":automatic?"Click configured logout control; verify login heading and password field return":"Observe operator logout; verify login screen returns","ERR-001":"Observe console error events throughout execution","API-001":"Observe HTTP responses, blocked requests and transport failures"};
       for(const item of cases){item.steps=stepDescriptions[item.id]||(item.id.startsWith("DASH-")?"Check exact configured dashboard text is visible":"No executable scenario configured");item.evidenceIds=evidence.filter(e=>e.caseIds.includes(item.id)).map(e=>e.id);if(["blocked","not_tested"].includes(item.status))item.executed=false;else item.executed=true;}
-      send(200,{version:5,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:[],errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
+      send(200,{version:6,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:[],errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
       return;
     }
     const errors=[],network=[],blocked=[],transport=[];
