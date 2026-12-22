@@ -48,9 +48,11 @@ let busy=false;
 const savedAccount=loadAccount();
 const localOrigin=process.env.QA_AUTHORIZED_ORIGIN||savedAccount?.origin||"";
 const approvedDependencies=new Set((process.env.QA_DEPENDENCY_ORIGINS||"").split(",").map(s=>s.trim()).filter(Boolean));
+const approvedPostDependencies=new Set((process.env.QA_DEPENDENCY_POST_ORIGINS||"").split(",").map(s=>s.trim()).filter(Boolean));
 function originOnly(value){const u=new URL(value);if(u.protocol!=="https:"||u.origin!==value)throw Error("Expected exact HTTPS origin");return u.origin;}
 if(localOrigin)originOnly(localOrigin);
 for(const origin of approvedDependencies)originOnly(origin);
+for(const origin of approvedPostDependencies){originOnly(origin);if(!approvedDependencies.has(origin))throw Error("POST dependency must also be an approved dependency origin");}
 console.log("AutoMind private agent: pairing code "+token);
 console.log("Keep this terminal open. Only approved QA environments may be tested.");
 console.log(savedAccount?"Saved test account loaded for "+savedAccount.origin:"No saved test account. Run node qa/private-agent.cjs --setup-account once.");
@@ -103,7 +105,7 @@ http.createServer(async(req,res)=>{
         const q=route.request();let dest;try{dest=new URL(q.url());}catch{return route.abort();}
         const same=dest.origin===url.origin;
         const permitted=same&&["GET","HEAD","POST","OPTIONS"].includes(q.method())||
-          !q.isNavigationRequest()&&approvedDependencies.has(dest.origin)&&["GET","HEAD","OPTIONS"].includes(q.method());
+          !q.isNavigationRequest()&&approvedDependencies.has(dest.origin)&&(["GET","HEAD","OPTIONS"].includes(q.method())||q.method()==="POST"&&approvedPostDependencies.has(dest.origin));
         if(permitted)return route.continue();
         if(blocked.length<50)blocked.push({path:dest.origin,method:q.method(),reason:"Outside locally authorized login scope"});
         return route.abort();
@@ -198,7 +200,7 @@ http.createServer(async(req,res)=>{
       if(authenticated)await capture(loggedOut?"Login screen after logout":"Logout verification unsuccessful",["SESSION-001"]);
       add("ERR-001","Console diagnostics","No observed browser errors",errors.length?"inconclusive":loginReady?"passed":"blocked",errors.length+" console errors");
       add("API-001","HTTP diagnostics","No unexpected HTTP errors",network.length||blocked.length||transport.length?"inconclusive":loginReady?"passed":"blocked",network.length+" HTTP errors; "+blocked.length+" policy restrictions");
-      for(const [id,title] of [["FIELD-001","Mandatory field validation"],["NAV-001","Authenticated navigation"],["FUNC-001","Banking business functions"]])add(id,title,"Approved executable scenario","not_tested","Not executed in assisted login mode");
+      for(const [id,title] of [["FIELD-001","Mandatory field validation"],["NAV-001","Authenticated navigation"],["FUNC-001","Banking business functions"]])add(id,title,"Approved executable scenario","not_tested","Not executed in login sanity mode");
       const stepDescriptions={"WEB-001":"Open configured application URL; inspect document response","LOGIN-001":"Wait for login heading and trial-click password field","LOGIN-005":automatic?"Locate mapped fields; fill saved test account; click sign in; verify dashboard marker and hidden password field":"Observe operator login and verify dashboard marker","SESSION-001":automatic?"Click configured logout control; verify login heading and password field return":"Observe operator logout; verify login screen returns","ERR-001":"Observe console error events throughout execution","API-001":"Observe HTTP responses, blocked requests and transport failures"};
       for(const item of cases){item.steps=stepDescriptions[item.id]||(item.id.startsWith("DASH-")?"Check exact configured dashboard text is visible":"No executable scenario configured");item.evidenceIds=evidence.filter(e=>e.caseIds.includes(item.id)).map(e=>e.id);if(["blocked","not_tested"].includes(item.status))item.executed=false;else item.executed=true;}
       send(200,{version:6,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:[],errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
