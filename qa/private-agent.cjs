@@ -286,29 +286,30 @@ http.createServer(async(req,res)=>{
         });
       }
       async function observeDestination(before,j){
+        let changedEver=false;
         const end=Date.now()+WAIT.readiness;let stableSince=0,last="";
         while(Date.now()<end&&!runExpired&&!page.isClosed()){
           try{
             assertOrigin();
             const current=await screenSignature();
-            const changed=current!==before;
+            const changed=current!==before;changedEver=changedEver||changed;
             const expectedOk=!j.expected||await exactVisible(j.expected).first().isVisible();
             const back=await buttonText(j.back);
             if(changed&&expectedOk&&await back.count()===1&&pendingRequests.size===0&&Date.now()-lastActivity>=1000){
               await back.click({trial:true,timeout:2000});
               if(current!==last){last=current;stableSince=Date.now();}
-              else if(Date.now()-stableSince>=2000)return true;
+              else if(Date.now()-stableSince>=2000)return {ready:true,changed:true};
             }else{stableSince=0;last="";}
           }catch{stableSince=0;last="";}
           await new Promise(resolve=>setTimeout(resolve,500));
         }
-        return false;
+        return {ready:false,changed:changedEver};
       }
       if(automatic&&journeys.length){
         let atDashboard=dashboardReady;
         for(const [i,j] of journeys.entries()){
           const id="NAV-"+String(i+101);
-          let status="blocked",actual="Dashboard not ready or previous return failed",clicked=false,ready=false;
+          let status="blocked",actual="Dashboard not ready or previous return failed",clicked=false,ready=false,changed=false;
           if(atDashboard&&!runExpired){
             try{
               assertOrigin();
@@ -320,9 +321,9 @@ http.createServer(async(req,res)=>{
               console.log("Visiting approved module: "+j.control);
               atDashboard=false;
               await control.click({timeout:WAIT.control});clicked=true;
-              ready=await observeDestination(before,j);
+              const observation=await observeDestination(before,j);ready=observation.ready;changed=observation.changed;
               status=ready&&j.expected?"passed":"inconclusive";
-              actual=ready?(j.expected?"Configured destination verified":"Changed screen observed; destination requirement not configured"):"Destination change/readiness not established";
+              actual=ready?(j.expected?"Configured destination verified":"Changed screen observed; destination requirement not configured"):changed?"Screen changed but readiness or destination assertion not established":"Click completed but no screen change observed";
               if(ready){
                 const fields=await page.locator("input:not([type=hidden]),select,textarea").evaluateAll(nodes=>nodes.filter(n=>n.getClientRects().length&&getComputedStyle(n).visibility==="visible").slice(0,40).map(n=>({tag:n.tagName,type:n.getAttribute("type"),label:(n.getAttribute("aria-label")||n.labels?.[0]?.textContent||n.getAttribute("placeholder")||"").trim().slice(0,100),required:n.hasAttribute("required")||n.getAttribute("aria-required")==="true",maxLength:n.getAttribute("maxlength")}))).catch(()=>[]);
                 discoveredFields.push(...fields.map(f=>({...f,screen:j.control})));
@@ -333,11 +334,22 @@ http.createServer(async(req,res)=>{
           cases[cases.length-1].steps="Locate approved control; click once; observe destination change and stable return control";
           if(clicked&&!runExpired){
             const evidenceId=await capture(j.control+(ready?" — observed screen":" — diagnostic"),[id]);
-            visitedScreens.push({module:j.control,ready,verified:ready&&Boolean(j.expected),evidenceId});
+            visitedScreens.push({module:j.control,clicked,changed,ready,verified:ready&&Boolean(j.expected),evidenceId});
             let returned=false;
-            try{assertOrigin();await (await unique(await buttonText(j.back))).click({timeout:WAIT.control});returned=await waitScreenReady(marker,profile.logout);if(returned&&j.expected&&await exactVisible(j.expected).first().isVisible())returned=false;}catch{}
+            try{
+              assertOrigin();
+              // A no-op navigation may already have left us on the dashboard.
+              if(!changed&&await exactVisible(marker).first().isVisible()){
+                returned=await waitScreenReady(marker,profile.logout);
+              }
+              if(!returned){
+                await (await unique(await buttonText(j.back))).click({timeout:WAIT.control});
+                returned=await waitScreenReady(marker,profile.logout);
+              }
+              if(returned&&j.expected&&await exactVisible(j.expected).first().isVisible())returned=false;
+            }catch{}
             atDashboard=returned;
-            add(id+"-BACK","Return from "+j.control,"Dashboard ready again",returned?"passed":"inconclusive",returned?"Dashboard readiness confirmed":"Return not verified; remaining navigation blocked");
+            add(id+"-BACK","Return from "+j.control,"Dashboard ready again",returned?"passed":"inconclusive",returned?(!changed?"Dashboard confirmed after no-op click":"Dashboard readiness confirmed"):"Return not verified; remaining navigation blocked");
             cases[cases.length-1].steps="Click approved return control; verify dashboard readiness";
             await capture(returned?"Dashboard after "+j.control:"Return from "+j.control+" — diagnostic",[id+"-BACK"]);
           }else{
@@ -362,7 +374,7 @@ http.createServer(async(req,res)=>{
       for(const [id,title] of [["FIELD-001","Custom mandatory, format and boundary validation"],["FUNC-001","Banking business functions"]])add(id,title,"Approved executable scenario","not_tested","Not executed in login sanity mode");
       const stepDescriptions={"WEB-001":"Open configured application URL; inspect document response","LOGIN-001":"Wait for login heading and trial-click password field","LOGIN-005":automatic?"Locate mapped fields; type saved test account using keyboard events; move focus out of each field; click sign in; check dashboard or explicit authentication rejection":"Observe operator login and verify dashboard marker","SESSION-001":automatic?"Click configured logout control; verify login heading and password field return":"Observe operator logout; verify login screen returns","ERR-001":"Observe console error events throughout execution","API-001":"Observe HTTP responses, blocked requests and transport failures"};
       for(const item of cases){item.steps=item.steps||stepDescriptions[item.id]||(item.id.startsWith("DASH-")?"Check exact configured dashboard text is visible":"No executable scenario configured");item.evidenceIds=evidence.filter(e=>e.caseIds.includes(item.id)).map(e=>e.id);if(["blocked","not_tested"].includes(item.status))item.executed=false;else item.executed=true;}
-      send(200,{version:12,visitedScreens,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/navigation/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:discoveredFields,errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
+      send(200,{version:13,visitedScreens,runExpired,waitLimits:WAIT,actionLog,runId,startedAt:new Date(started).toISOString(),finishedAt:new Date().toISOString(),evidence,verdict:automatic?"Automated login/dashboard/navigation/logout sanity — not a release sign-off":"Assisted login/logout sanity — not a release sign-off",cases,fields:discoveredFields,errors,network,blocked,transport,screenshot:null,duration:Math.round((Date.now()-started)/1000)});
       return;
     }
     const errors=[],network=[],blocked=[],transport=[];
